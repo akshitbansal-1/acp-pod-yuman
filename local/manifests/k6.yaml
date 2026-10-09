@@ -1,0 +1,42 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: load}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: k6-script, namespace: load}
+data:
+  script.js: |
+    import http from 'k6/http';
+    export const options = {
+      noConnectionReuse: true,
+      scenarios: {
+        steady: {
+          executor: 'constant-arrival-rate',
+          rate: parseInt(__ENV.RATE || '200'), timeUnit: '1s', duration: '24h',
+          preAllocatedVUs: 50, maxVUs: 600,
+        },
+      },
+    };
+    export default function () {
+      http.post('http://dummy-adserver.adserver:8080/bid', '{}', { headers: { 'Content-Type': 'application/json' } });
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: k6, namespace: load}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: k6}}
+  template:
+    metadata: {labels: {app: k6}}
+    spec:
+      nodeSelector: {pool: apps}
+      containers:
+        - name: k6
+          image: grafana/k6:latest
+          args: [run, /scripts/script.js]
+          env: [{name: RATE, value: "200"}]
+          volumeMounts: [{name: s, mountPath: /scripts}]
+          resources: {requests: {cpu: 500m, memory: 256Mi}}
+      volumes: [{name: s, configMap: {name: k6-script}}]

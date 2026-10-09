@@ -1,0 +1,25 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata: {name: dummy-adserver, namespace: adserver}
+spec:
+  groups:
+    - name: dummy-adserver
+      rules:
+        - alert: AdserverHighErrorRate
+          expr: |
+            sum by (track)(rate(adserver_requests_total{namespace="adserver",code=~"5.."}[2m]))
+            / sum by (track)(rate(adserver_requests_total{namespace="adserver"}[2m])) > 0.02
+          for: 2m
+          labels: {severity: critical, service: dummy-adserver, namespace: adserver}
+          annotations: {summary: "Error rate above 2% on {{ $labels.track }}"}
+        - alert: AdserverHighP99
+          expr: |
+            histogram_quantile(0.99, sum by (track, le)(rate(adserver_request_duration_seconds_bucket{namespace="adserver"}[2m]))) > 0.15
+          for: 3m
+          labels: {severity: warning, service: dummy-adserver, namespace: adserver}
+          annotations: {summary: "p99 above 150ms on {{ $labels.track }}"}
+        - alert: AdserverPodRestarting
+          expr: increase(kube_pod_container_status_restarts_total{namespace="adserver"}[5m]) > 2
+          for: 1m
+          labels: {severity: critical, service: dummy-adserver, namespace: adserver}
+          annotations: {summary: "Pod {{ $labels.pod }} restarting"}

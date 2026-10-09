@@ -1,0 +1,7 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata: {name: dummy-adserver, namespace: adserver}
+spec:
+  selector: {matchLabels: {app: dummy-adserver}}
+  podTargetLabels: [app, track, version]
+  podMetricsEndpoints: [{port: http, path: /metrics, interval: 15s}]

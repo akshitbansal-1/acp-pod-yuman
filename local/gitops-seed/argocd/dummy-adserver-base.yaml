@@ -1,0 +1,19 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: dummy-adserver-base
+  namespace: argocd
+  labels: {ops.service: dummy-adserver, ops.track: base}
+spec:
+  project: default
+  source: {repoURL: "http://gitea-http.gitea:3000/ops/gitops.git", targetRevision: main, path: apps/dummy-adserver/base}
+  destination: {server: "https://kubernetes.default.svc", namespace: adserver}
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    syncOptions: [CreateNamespace=true]
+    retry:
+      limit: 5
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 1m

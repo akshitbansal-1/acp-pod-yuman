@@ -10,7 +10,7 @@ export REPO_ROOT
 -include .env
 export
 
-.PHONY: prereqs colima-up cluster-up platform-up seed ui ui-stop down nuke all
+.PHONY: adserver-image seed-gitops k6 deploy-pilot promote reset load prereqs colima-up cluster-up platform-up seed ui ui-stop down nuke all
 
 prereqs:
 	@for b in colima docker docker-buildx kind kubectl helm helmfile uv jq yq; do \
@@ -67,3 +67,27 @@ nuke: down
 	colima delete -p $(COLIMA_PROFILE) -f
 
 all: colima-up cluster-up platform-up seed
+
+adserver-image:
+	DOCKER_BUILDKIT=0 docker build -t dummy-adserver:1.0.0 local/dummy-adserver
+	kind load docker-image dummy-adserver:1.0.0 --name $(CLUSTER)
+
+# needs `make ui` running (Gitea on :3001)
+seed-gitops: adserver-image
+	local/scripts/seed_gitops.sh
+
+k6:
+	kubectl apply -f local/manifests/k6.yaml
+
+deploy-pilot:
+	@test -n "$(V)" || (echo "usage: make deploy-pilot V=v2 FAULT=latency"; exit 1)
+	local/scripts/deploy_pilot.sh $(V) $(or $(FAULT),none)
+
+promote:
+	local/scripts/promote.sh
+
+reset:
+	local/scripts/reset.sh
+
+load:
+	kubectl -n load set env deploy/k6 RATE=$(or $(RATE),200)

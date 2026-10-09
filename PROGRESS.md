@@ -1,5 +1,5 @@
 # PROGRESS
-Current milestone: M0 done, next M1
+Current milestone: M1 done, next M2
 
 ## Checklist
 ### M0
@@ -20,3 +20,13 @@ Current milestone: M0 done, next M1
 - 2026-10-09: M0 Done-when all verified: nodes labeled, gitea/argocd/monitoring pods Ready, UIs respond via make ui, hostPath /ops-out write visible on Mac.
 - Colima VM sized 6cpu/10GB (Mac has 16GB); previous `default` VM stopped (incl. container breathify-postgres) — restart with `colima start`.
 - Service names match plan defaults (gitea-http, argocd-server, kube-prometheus-stack-*).
+- buildx plugin exits 255 silently in the agent shell; Makefile builds with DOCKER_BUILDKIT=0 (legacy builder). Works fine for this simple image.
+- ArgoCD apps race on CreateNamespace on first sync; added retry policy to Applications.
+- 2026-10-09: M1 verified. Pilot share ~20% (30.7 vs 127 rps). deploy-pilot v2 latency: pilot p99 133ms vs master 44ms after ~2 min. reset returns both tracks to v1/none.
+- Note for M3: baseline p99 sits near 43ms but spikes toward ~100ms right after pod start (0.5% timeouts at 120ms); skip rounds during warmup.
+
+### M1 (all done)
+- [x] dummy-adserver app + Dockerfile + unit tests per FAULT mode
+- [x] GitOps seed + Applications applied
+- [x] PodMonitor, PrometheusRule, k6
+- [x] deploy_pilot.sh, promote.sh, reset.sh; Make targets
