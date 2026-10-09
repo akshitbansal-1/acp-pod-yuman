@@ -1,0 +1,32 @@
+prometheus:
+  prometheusSpec:
+    podMonitorSelectorNilUsesHelmValues: false
+    serviceMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    nodeSelector: {pool: apps}
+kubeEtcd: {enabled: false}
+kubeControllerManager: {enabled: false}
+kubeScheduler: {enabled: false}
+kubeProxy: {enabled: false}
+grafana:
+  nodeSelector: {pool: apps}
+prometheusOperator:
+  nodeSelector: {pool: apps}
+kube-state-metrics:
+  nodeSelector: {pool: apps}
+alertmanager:
+  alertmanagerSpec:
+    nodeSelector: {pool: apps}
+  config:
+    route:
+      receiver: ops-copilot
+      group_by: [alertname, namespace]
+      group_wait: 10s
+      group_interval: 1m
+      repeat_interval: 1h
+    receivers:
+      - name: "null"
+      - name: ops-copilot
+        webhook_configs:
+          - url: http://ops-copilot.ops:8080/hooks/alertmanager
+            send_resolved: true

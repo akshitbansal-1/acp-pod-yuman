@@ -1,0 +1,12 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: ops-lab
+nodes:
+  - role: control-plane
+  - role: worker
+    labels: {pool: apps}
+    extraMounts:
+      - hostPath: ${REPO_ROOT}/local/out
+        containerPath: /ops-out
+  - role: worker
+    labels: {pool: airflow-workers}

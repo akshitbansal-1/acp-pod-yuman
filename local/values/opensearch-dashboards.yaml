@@ -1,0 +1,4 @@
+opensearchHosts: http://opensearch-cluster-master:9200
+nodeSelector: {pool: apps}
+extraEnvs:
+  - {name: DISABLE_SECURITY_DASHBOARDS_PLUGIN, value: "true"}

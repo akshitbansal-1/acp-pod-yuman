@@ -1,0 +1,17 @@
+postgresql-ha: {enabled: false}
+postgresql: {enabled: false}
+valkey-cluster: {enabled: false}
+valkey: {enabled: false}
+redis-cluster: {enabled: false}
+redis: {enabled: false}
+nodeSelector: {pool: apps}
+gitea:
+  admin:
+    username: ops
+    password: {{ requiredEnv "GITEA_ADMIN_PASSWORD" | quote }}
+    email: ops@example.local
+  config:
+    database: {DB_TYPE: sqlite3}
+    session: {PROVIDER: memory}
+    cache: {ADAPTER: memory}
+    queue: {TYPE: level}

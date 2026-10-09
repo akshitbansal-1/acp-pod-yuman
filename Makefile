@@ -1,0 +1,69 @@
+SHELL := /bin/bash
+REPO_ROOT := $(shell pwd)
+PROFILE ?= core
+COLIMA_PROFILE ?= ops-lab
+COLIMA_CPU ?= 6
+COLIMA_MEM ?= 12
+CLUSTER := ops-lab
+export REPO_ROOT
+
+-include .env
+export
+
+.PHONY: prereqs colima-up cluster-up platform-up seed ui ui-stop down nuke all
+
+prereqs:
+	@for b in colima docker docker-buildx kind kubectl helm helmfile uv jq yq; do \
+	  command -v $$b >/dev/null || echo "MISSING: $$b"; done; \
+	  helm plugin list | grep -q '^diff' || echo "MISSING: helm plugin diff"; \
+	  echo "prereq check done"
+
+colima-up:
+	colima start -p $(COLIMA_PROFILE) --cpu $(COLIMA_CPU) --memory $(COLIMA_MEM) --disk 80 \
+	  --vm-type vz --mount-type virtiofs --mount "$(REPO_ROOT):w"
+	docker context use colima-$(COLIMA_PROFILE) >/dev/null
+	colima ssh -p $(COLIMA_PROFILE) -- sudo sysctl -w vm.max_map_count=262144
+	colima ssh -p $(COLIMA_PROFILE) -- sudo sysctl -w fs.inotify.max_user_instances=512
+	colima ssh -p $(COLIMA_PROFILE) -- sudo sysctl -w fs.inotify.max_user_watches=524288
+
+cluster-up:
+	@mkdir -p local/out
+	envsubst '$$REPO_ROOT' < local/kind.yaml.tmpl > local/kind.yaml
+	kind get clusters | grep -qx $(CLUSTER) || kind create cluster --config local/kind.yaml
+	kubectl config use-context kind-$(CLUSTER)
+	kubectl taint nodes -l pool=airflow-workers dedicated=airflow:NoSchedule --overwrite
+
+platform-up:
+	@test -n "$$GITEA_ADMIN_PASSWORD" || (echo "set GITEA_ADMIN_PASSWORD in .env"; exit 1)
+	cd local && helmfile -l tier=core sync $(if $(filter full,$(PROFILE)),&& helmfile -l tier=full sync,)
+
+# Creates empty ops/gitops repo via Gitea API (needs port-forward; make ui or this target's own).
+seed:
+	@kubectl -n gitea port-forward svc/gitea-http 3001:3000 >/dev/null 2>&1 & echo $$! > /tmp/ops-seed-pf.pid; sleep 3; \
+	for r in gitops dags; do \
+	  curl -s -o /dev/null -w "repo $$r: %{http_code}\n" -u ops:$$GITEA_ADMIN_PASSWORD \
+	    -H 'Content-Type: application/json' -d "{\"name\":\"$$r\",\"default_branch\":\"main\"}" \
+	    http://localhost:3001/api/v1/user/repos; done; \
+	kill $$(cat /tmp/ops-seed-pf.pid)
+
+ui:
+	@mkdir -p local/out/.pf
+	@pf() { kubectl -n $$1 port-forward svc/$$2 $$3 >/dev/null 2>&1 & echo $$! >> local/out/.pf/pids; }; \
+	rm -f local/out/.pf/pids; \
+	pf argocd argocd-server 8081:80; \
+	pf monitoring kube-prometheus-stack-grafana 3000:80; \
+	pf gitea gitea-http 3001:3000; \
+	pf monitoring kube-prometheus-stack-prometheus 9090:9090; \
+	pf monitoring kube-prometheus-stack-alertmanager 9093:9093; \
+	echo "ArgoCD :8081  Grafana :3000  Gitea :3001  Prometheus :9090  Alertmanager :9093"
+
+ui-stop:
+	@test -f local/out/.pf/pids && xargs kill < local/out/.pf/pids; rm -f local/out/.pf/pids; true
+
+down: ui-stop
+	kind delete cluster --name $(CLUSTER)
+
+nuke: down
+	colima delete -p $(COLIMA_PROFILE) -f
+
+all: colima-up cluster-up platform-up seed

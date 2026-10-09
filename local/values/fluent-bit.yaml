@@ -1,0 +1,14 @@
+tolerations:
+  - {key: dedicated, operator: Equal, value: airflow, effect: NoSchedule}
+config:
+  outputs: |
+    [OUTPUT]
+        Name               opensearch
+        Match              kube.*
+        Host               opensearch-cluster-master.logging.svc
+        Port               9200
+        Logstash_Format    On
+        Logstash_Prefix    logs
+        Replace_Dots       On
+        Suppress_Type_Name On
+        Trace_Error        On

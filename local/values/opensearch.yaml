@@ -1,0 +1,7 @@
+singleNode: true
+opensearchJavaOpts: "-Xms512m -Xmx512m"
+persistence: {size: 5Gi}
+nodeSelector: {pool: apps}
+extraEnvs:
+  - {name: DISABLE_SECURITY_PLUGIN, value: "true"}
+  - {name: DISABLE_INSTALL_DEMO_CONFIG, value: "true"}

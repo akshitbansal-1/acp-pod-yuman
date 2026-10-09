@@ -1,0 +1,17 @@
+repositories:
+  - {name: gitea, url: https://dl.gitea.com/charts}
+  - {name: argo, url: https://argoproj.github.io/argo-helm}
+  - {name: prometheus-community, url: https://prometheus-community.github.io/helm-charts}
+  - {name: opensearch, url: https://opensearch-project.github.io/helm-charts}
+  - {name: fluent, url: https://fluent.github.io/helm-charts}
+  - {name: apache-airflow, url: https://airflow.apache.org}
+
+releases:
+  - {name: gitea, namespace: gitea, chart: gitea/gitea, version: 12.7.0, labels: {tier: core}, values: [values/gitea.yaml.gotmpl]}
+  - {name: argocd, namespace: argocd, chart: argo/argo-cd, version: 10.10.1, labels: {tier: core}, values: [values/argocd.yaml]}
+  - {name: kube-prometheus-stack, namespace: monitoring, chart: prometheus-community/kube-prometheus-stack, version: 92.2.0, labels: {tier: core}, values: [values/kube-prometheus-stack.yaml]}
+  - {name: opensearch, namespace: logging, chart: opensearch/opensearch, version: 3.9.0, labels: {tier: full}, values: [values/opensearch.yaml]}
+  - {name: opensearch-dashboards, namespace: logging, chart: opensearch/opensearch-dashboards, version: 3.9.0, labels: {tier: full}, values: [values/opensearch-dashboards.yaml]}
+  - {name: fluent-bit, namespace: logging, chart: fluent/fluent-bit, version: 0.58.3, labels: {tier: full}, values: [values/fluent-bit.yaml]}
+  # Airflow 2.10.5 is chart 1.16.0 (newer charts ship Airflow 3.x). Values added in M6.
+  - {name: airflow, namespace: airflow, chart: apache-airflow/airflow, version: 1.16.0, labels: {tier: full}, values: [values/airflow.yaml]}

@@ -1,0 +1,35 @@
+global:
+  nodeSelector: {pool: apps}
+configs:
+  params:
+    server.insecure: true
+  cm:
+    timeout.reconciliation: 30s
+notifications:
+  notifiers:
+    service.webhook.ops-copilot: |
+      url: http://ops-copilot.ops:8080
+      headers:
+        - name: Content-Type
+          value: application/json
+  templates:
+    template.app-deployed: |
+      webhook:
+        ops-copilot:
+          method: POST
+          path: /hooks/argocd
+          body: |
+            {
+              "app": "{{.app.metadata.name}}",
+              "service": "{{index .app.metadata.labels "ops.service"}}",
+              "track": "{{index .app.metadata.labels "ops.track"}}",
+              "revision": "{{.app.status.sync.revision}}",
+              "images": {{toJson .app.status.summary.images}},
+              "phase": "{{.app.status.operationState.phase}}",
+              "finishedAt": "{{.app.status.operationState.finishedAt}}"
+            }
+  triggers:
+    trigger.on-deployed: |
+      - when: app.status.operationState != nil and app.status.operationState.phase in ['Succeeded'] and app.status.health.status == 'Healthy'
+        oncePer: app.status.sync.revision
+        send: [app-deployed]
