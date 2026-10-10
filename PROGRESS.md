@@ -1,5 +1,5 @@
 # PROGRESS
-Current milestone: M1 done, next M2
+Current milestone: M2 done, next M3
 
 ## Checklist
 ### M0
@@ -30,3 +30,19 @@ Current milestone: M1 done, next M2
 - [x] GitOps seed + Applications applied
 - [x] PodMonitor, PrometheusRule, k6
 - [x] deploy_pilot.sh, promote.sh, reset.sh; Make targets
+
+### M2
+- [x] Project setup: pyproject (uv), FastAPI app, settings, config loader (local.yaml merged last), registry, SQLite store (WAL), asyncio queue + 4 workers, scheduler
+- [x] Models (section 4, check/evidence only; investigator models come in M5)
+- [x] Source adapters argocd, alertmanager, cdevents, generic with fixture tests
+- [x] Sinks file_incidents, file_notifier; API endpoints
+- [x] Connectors prometheus, alertmanager, kubernetes + healthchecks; /readyz
+- [x] K8s manifests, ArgoCD notifications values, Alertmanager receiver
+- [x] Router: deploy -> record_change only; alert -> incident + placeholder note
+
+- 2026-10-10: M2 built. 22 unit tests, ruff clean. ops-copilot deployed (make ops-up), /readyz all connectors OK (RBAC works).
+- ArgoCD trigger `oncePer: sync.revision` also fired for the *master* app on any commit (revision changes though nothing deployed) -> would wrongly supersede pilot verification in M3. Changed to `oncePer: operationState.finishedAt`.
+- ConfigMap cannot hold paths: `make ops-config` flattens config/ ("/" -> "__"), loader maps back.
+- IncidentPlatform gained `find_open(fingerprint)` and `list_incidents()` (needed for dedup / resolve / API).
+- ops-copilot Deployment uses strategy Recreate (SQLite on RWO PVC).
+- uv resolved Python 3.13 locally; image is 3.12.

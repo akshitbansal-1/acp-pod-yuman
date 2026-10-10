@@ -1,0 +1,24 @@
+"""Maps config `type` strings to classes. Adding a tool = one class + one line here + config."""
+from .adapters.sinks.file_incidents import FileIncidents
+from .adapters.sinks.file_notifier import FileNotifier
+from .adapters.sources.alertmanager import AlertmanagerSource
+from .adapters.sources.argocd import ArgoCDSource
+from .adapters.sources.cdevents import CDEventsSource
+from .adapters.sources.generic import GenericSource
+from .connectors.alertmanager import AlertmanagerConnector
+from .connectors.kubernetes import KubernetesConnector
+from .connectors.prometheus import PrometheusConnector
+
+SOURCES = {
+    "argocd": ArgoCDSource,
+    "alertmanager": AlertmanagerSource,
+    "cdevents": CDEventsSource,
+    "generic": GenericSource,
+}
+INCIDENT_PLATFORMS = {"file_incidents": FileIncidents}
+NOTIFIERS = {"file_notifier": FileNotifier}
+CONNECTORS = {
+    "prometheus": PrometheusConnector,
+    "alertmanager": AlertmanagerConnector,
+    "kubernetes": KubernetesConnector,
+}

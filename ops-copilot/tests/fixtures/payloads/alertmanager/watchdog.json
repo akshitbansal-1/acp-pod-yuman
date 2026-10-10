@@ -1,0 +1,1 @@
+{"version":"4","status":"firing","receiver":"ops-copilot","alerts":[{"status":"firing","labels":{"alertname":"Watchdog","severity":"none"},"annotations":{},"startsAt":"2026-10-09T09:00:00Z","fingerprint":"wd0"}]}

@@ -1,0 +1,1 @@
+{"app":"dummy-adserver-pilot","service":"dummy-adserver","track":"pilot","revision":"66a033d9d46b14c2db44a14a515172de47e89d17","images":["dummy-adserver:1.0.0"],"phase":"Succeeded","finishedAt":"2026-10-09T09:38:20Z"}

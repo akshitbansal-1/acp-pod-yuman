@@ -1,0 +1,1 @@
+{"version":"4","status":"resolved","receiver":"ops-copilot","alerts":[{"status":"resolved","labels":{"alertname":"AdserverPodRestarting","severity":"critical","namespace":"adserver","service":"dummy-adserver"},"annotations":{},"startsAt":"2026-10-09T09:40:00Z","endsAt":"2026-10-09T09:50:00Z","fingerprint":"aaaa1111"}]}

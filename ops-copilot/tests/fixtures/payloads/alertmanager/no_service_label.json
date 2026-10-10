@@ -1,0 +1,1 @@
+{"version":"4","status":"firing","alerts":[{"status":"firing","labels":{"alertname":"KubePodNotReady","severity":"warning","namespace":"adserver"},"annotations":{},"startsAt":"2026-10-09T09:40:00Z","fingerprint":"bbbb2222"}]}

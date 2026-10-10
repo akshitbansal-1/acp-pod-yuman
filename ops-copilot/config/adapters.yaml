@@ -1,0 +1,18 @@
+sources:
+  - {name: argocd,       type: argocd}          # POST /hooks/argocd
+  - {name: alertmanager, type: alertmanager}    # POST /hooks/alertmanager
+  - {name: cdevents,     type: cdevents}        # POST /hooks/cdevents
+ignore_alerts: [Watchdog, InfoInhibitor]
+incident_platform: {type: file_incidents, dir: /ops-out/incidents}
+notifier:          {type: file_notifier,  dir: /ops-out/notifications}
+connectors:
+  prometheus:   {url: "http://kube-prometheus-stack-prometheus.monitoring:9090"}
+  alertmanager: {url: "http://kube-prometheus-stack-alertmanager.monitoring:9093"}
+  opensearch:   {url: "http://opensearch-cluster-master.logging:9200", index: "logs-*"}
+  kubernetes:   {in_cluster: true}
+  airflow:      {url: "http://airflow-webserver.airflow:8080", user_env: AIRFLOW_USER, password_env: AIRFLOW_PASSWORD}
+  gitea:        {url: "http://gitea-http.gitea:3000"}
+links:
+  grafana: http://localhost:3000
+  dashboards: http://localhost:5601
+  gitea: http://localhost:3001

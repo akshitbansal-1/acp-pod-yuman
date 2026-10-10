@@ -1,0 +1,1 @@
+{"status":"firing","alerts":[{"status":"firing","labels":{"alertname":"AdserverBErrorRate","severity":"critical","service":"dummy-adserver-b"},"annotations":{"summary":"errors"},"startsAt":"2026-10-09T10:05:00Z","fingerprint":"gr1"},{"status":"firing","labels":{"alertname":"Other","severity":"warning"},"annotations":{},"startsAt":"2026-10-09T10:05:00Z","fingerprint":"gr2"}]}

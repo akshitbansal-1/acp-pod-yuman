@@ -10,7 +10,7 @@ export REPO_ROOT
 -include .env
 export
 
-.PHONY: adserver-image seed-gitops k6 deploy-pilot promote reset load prereqs colima-up cluster-up platform-up seed ui ui-stop down nuke all
+.PHONY: ops-image ops-config ops-secrets ops-up ops-reload ops-test adserver-image seed-gitops k6 deploy-pilot promote reset load prereqs colima-up cluster-up platform-up seed ui ui-stop down nuke all
 
 prereqs:
 	@for b in colima docker docker-buildx kind kubectl helm helmfile uv jq yq; do \
@@ -53,9 +53,10 @@ ui:
 	pf argocd argocd-server 8081:80; \
 	pf monitoring kube-prometheus-stack-grafana 3000:80; \
 	pf gitea gitea-http 3001:3000; \
+	pf ops ops-copilot 8080:8080; \
 	pf monitoring kube-prometheus-stack-prometheus 9090:9090; \
 	pf monitoring kube-prometheus-stack-alertmanager 9093:9093; \
-	echo "ArgoCD :8081  Grafana :3000  Gitea :3001  Prometheus :9090  Alertmanager :9093"
+	echo "ops-copilot :8080  ArgoCD :8081  Grafana :3000  Gitea :3001  Prometheus :9090  Alertmanager :9093"
 
 ui-stop:
 	@test -f local/out/.pf/pids && xargs kill < local/out/.pf/pids; rm -f local/out/.pf/pids; true
@@ -91,3 +92,34 @@ reset:
 
 load:
 	kubectl -n load set env deploy/k6 RATE=$(or $(RATE),200)
+
+# ---- ops-copilot ----
+ops-test:
+	cd ops-copilot && uv run ruff check . && uv run pytest -q
+
+ops-image:
+	DOCKER_BUILDKIT=0 docker build -t ops-copilot:dev ops-copilot
+	kind load docker-image ops-copilot:dev --name $(CLUSTER)
+
+# Config tree -> one flat ConfigMap; "/" in paths becomes "__" (the app maps it back).
+ops-config:
+	kubectl apply -f local/manifests/ops-copilot/namespace.yaml
+	cd ops-copilot/config && kubectl -n ops create configmap ops-copilot-config \
+	  $$(find . -type f -name '*.yaml' | sed 's|^\./||' | while read f; do printf -- "--from-file=%s=%s " "$$(echo $$f | sed 's|/|__|g')" "$$f"; done) \
+	  --dry-run=client -o yaml | kubectl apply -f -
+
+ops-secrets:
+	kubectl apply -f local/manifests/ops-copilot/namespace.yaml
+	kubectl -n ops create secret generic ops-copilot-secrets \
+	  --from-literal=ANTHROPIC_API_KEY="$$ANTHROPIC_API_KEY" \
+	  --from-literal=AIRFLOW_USER="$$AIRFLOW_USER" --from-literal=AIRFLOW_PASSWORD="$$AIRFLOW_PASSWORD" \
+	  --dry-run=client -o yaml | kubectl apply -f -
+
+ops-up: ops-image ops-config ops-secrets
+	kubectl apply -f local/manifests/ops-copilot/
+	kubectl -n ops rollout restart deploy/ops-copilot
+	kubectl -n ops rollout status deploy/ops-copilot --timeout=180s
+
+ops-reload: ops-image ops-config
+	kubectl -n ops rollout restart deploy/ops-copilot
+	kubectl -n ops rollout status deploy/ops-copilot --timeout=180s

@@ -1,0 +1,16 @@
+name: dummy-adserver
+archetype: rtb_serving
+owner_team: serving
+match:
+  namespace: adserver
+  app: dummy-adserver
+vars:
+  selector: 'namespace="adserver",app="dummy-adserver"'
+  requests_metric: adserver_requests_total
+  latency_metric: adserver_request_duration_seconds
+  bid_requests_metric: adserver_bid_requests_total
+  bids_metric: adserver_bids_total
+  timeouts_metric: adserver_bid_timeouts_total
+  window: 5m
+overrides: {}
+extra_signals: {}

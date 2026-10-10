@@ -1,0 +1,2 @@
+vars_override: {window: 2m}
+verify_override: {warmup_s: 120, interval_s: 60, rounds: 10}
