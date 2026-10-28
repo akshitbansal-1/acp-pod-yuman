@@ -20,6 +20,7 @@ class AppContext:
     incidents: Any = None
     notifier: Any = None
     queue: Any = None
+    deploy_verify: Any = None
 
 
 def build_context(settings: Settings) -> AppContext:

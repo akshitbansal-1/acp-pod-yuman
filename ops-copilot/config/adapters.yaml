@@ -2,6 +2,7 @@ sources:
   - {name: argocd,       type: argocd}          # POST /hooks/argocd
   - {name: alertmanager, type: alertmanager}    # POST /hooks/alertmanager
   - {name: cdevents,     type: cdevents}        # POST /hooks/cdevents
+out_dir: /ops-out
 ignore_alerts: [Watchdog, InfoInhibitor]
 incident_platform: {type: file_incidents, dir: /ops-out/incidents}
 notifier:          {type: file_notifier,  dir: /ops-out/notifications}

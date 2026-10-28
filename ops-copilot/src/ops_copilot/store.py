@@ -85,6 +85,13 @@ class Store:
         if finished:
             self._exec("UPDATE runs SET finished_at=? WHERE id=?", (now(), rid))
 
+    def fail_stale_runs(self) -> int:
+        """Runs still `running` at startup belong to a previous process."""
+        n = len(self._exec("SELECT id FROM runs WHERE status='running'"))
+        self._exec("UPDATE runs SET status='error', finished_at=? WHERE status='running'",
+                   (now(),))
+        return n
+
     @staticmethod
     def _run(r: sqlite3.Row) -> dict:
         return {**dict(r), "data": json.loads(r["data"])}

@@ -7,8 +7,8 @@ log = logging.getLogger(__name__)
 
 
 class Router:
-    """M2: deploys are only recorded as changes; alerts open an incident with a placeholder
-    note. Playbooks replace these handlers in later milestones."""
+    """Deploys are recorded, then handed to deploy_verify. Alerts open an incident with a
+    placeholder note (triage playbook arrives in a later milestone)."""
 
     def __init__(self, ctx):
         self.ctx = ctx
@@ -16,6 +16,7 @@ class Router:
     async def handle(self, event_id, event) -> None:
         if isinstance(event, DeployEvent):
             await asyncio.to_thread(self.ctx.incidents.record_change, event)
+            await self.ctx.deploy_verify.on_deploy(event)
         elif isinstance(event, AlertEvent):
             await asyncio.to_thread(self._alert, event)
         elif isinstance(event, TickEvent):

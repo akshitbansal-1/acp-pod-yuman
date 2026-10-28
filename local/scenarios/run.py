@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Acceptance scenarios (plan section 17). Stdlib only.
+
+Usage: python3 local/scenarios/run.py S1 [S2 ...]     (needs `make ui` port-forwards)
+Each scenario: reset -> wait for traffic -> action -> poll for expectation -> reset.
+Writes local/out/scenario-report.md for the scenarios run in this invocation.
+"""
+import json
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from datetime import UTC, datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+OPS, PROM = "http://localhost:8080", "http://localhost:9090"
+SERVICE = "dummy-adserver"
+OUT = ROOT / "local" / "out"
+
+
+def get(url: str):
+    with urllib.request.urlopen(url, timeout=15) as r:
+        return json.load(r)
+
+
+def sh(*cmd: str) -> str:
+    return subprocess.run(cmd, cwd=ROOT, check=True, capture_output=True, text=True).stdout
+
+
+def log(msg: str) -> None:
+    print(f"[{datetime.now(UTC):%H:%M:%S}] {msg}", flush=True)
+
+
+def wait_for(fn, timeout: float, every: float = 10, what: str = "condition"):
+    end = time.time() + timeout
+    while time.time() < end:
+        v = fn()
+        if v:
+            return v
+        time.sleep(every)
+    raise TimeoutError(f"timed out waiting for {what}")
+
+
+def both_tracks_have_traffic() -> bool:
+    q = urllib.parse.quote("sum by (track)(rate(adserver_requests_total[1m]))")
+    res = get(f"{PROM}/api/v1/query?query={q}")["data"]["result"]
+    rates = {r["metric"]["track"]: float(r["value"][1]) for r in res}
+    return rates.get("pilot", 0) > 5 and rates.get("master", 0) > 20
+
+
+def settled(version: str = "v1") -> bool:
+    items = json.loads(sh("kubectl", "--context", "kind-ops-lab", "-n", "adserver", "get", "deploy", "-o", "json"))["items"]
+    return len(items) == 2 and all(
+        d["metadata"]["labels"]["version"] == version
+        and d["status"].get("updatedReplicas") == d["spec"]["replicas"]
+        == d["status"].get("readyReplicas") == d["status"].get("replicas")
+        for d in items)
+
+
+def reset() -> None:
+    sh("local/scripts/reset.sh")
+    wait_for(settled, 300, 5, "reset rollout")
+    wait_for(both_tracks_have_traffic, 300, 10, "traffic on both tracks")
+
+
+def deploy(version: str, fault: str) -> datetime:
+    t0 = datetime.now(UTC)
+    sh("local/scripts/deploy_pilot.sh", version, fault)
+    log(f"deployed pilot {version} fault={fault}")
+    return t0
+
+
+def find_run(version: str, since: datetime) -> dict | None:
+    runs = get(f"{OPS}/api/runs?playbook=deploy_verify&service={SERVICE}&limit=50")
+    for r in runs:
+        if r["data"]["event"]["version"] == version and \
+                datetime.fromisoformat(r["started_at"]) >= since:
+            return r
+    return None
+
+
+def wait_run_done(version: str, since: datetime, timeout: float) -> dict:
+    def done():
+        r = find_run(version, since)
+        return r if r and r["status"] != "running" else None
+    return wait_for(done, timeout, 15, f"verify run for {version} to finish")
+
+
+def incident_for(run_id: str) -> dict | None:
+    for i in get(f"{OPS}/api/incidents"):
+        if i["name"] == "DeployVerificationFailed" and i["status"] == "open":
+            if run_id in (OUT / "incidents" / i["id"] / "incident.md").read_text():
+                return i
+    return None
+
+
+def expect_fail(fault: str, signal: str, timeout: float):
+    def scenario(res: dict):
+        since = deploy("v2", fault)
+        run = wait_run_done("v2", since, timeout)
+        res["run"] = run["id"]
+        ok = run["status"] == "fail" and signal in run["data"].get("failing_signals", [])
+        verdict_file = OUT / "deploys" / SERVICE / f"{run['id']}.md"
+        ok = ok and verdict_file.exists() and incident_for(run["id"]) is not None
+        res["notes"] = f"status={run['status']} failing={run['data'].get('failing_signals')}"
+        return ok
+    return scenario
+
+
+def s1(res: dict):
+    since = deploy("v2", "none")
+    run = wait_run_done("v2", since, 15 * 60)
+    res["run"] = run["id"]
+    res["notes"] = f"status={run['status']} rounds={[r['status'] for r in run['data']['rounds']]}"
+    return run["status"] == "pass"
+
+
+def s4(res: dict):
+    """Logs-only regression: metrics unchanged, new ERROR template on the pilot."""
+    since = deploy("v2", "newlog")
+    run = wait_run_done("v2", since, 10 * 60)
+    res["run"] = run["id"]
+    results = [x for r in run["data"]["rounds"] for x in r["results"]]
+    pvm = [x["status"] for x in results if x["check"] == "pilot_vs_master"]
+    nel = [x["status"] for x in results if x["check"] == "new_error_logs"]
+    res["notes"] = f"status={run['status']} pilot_vs_master={pvm} new_error_logs={nel}"
+    return (run["status"] == "fail" and pvm and set(pvm) == {"pass"} and nel[-1] == "fail"
+            and (OUT / "deploys" / SERVICE / f"{run['id']}.md").exists()
+            and incident_for(run["id"]) is not None)
+
+
+def s8(res: dict):
+    bad, runs = [], []
+    try:
+        for i in range(5):
+            version = f"v{i + 2}"
+            since = deploy(version, "none")
+            wait_for(lambda: find_run(version, since), 300, 5, "run to start")
+            time.sleep(150)
+            sh("make", "load", "RATE=400")
+            log("load -> 400")
+            time.sleep(180)
+            sh("make", "load", "RATE=200")
+            log("load -> 200")
+            run = wait_run_done(version, since, 20 * 60)
+            runs.append(f"{version}:{run['status']}")
+            if run["status"] == "fail":
+                bad.append(run["id"])
+    finally:
+        sh("make", "load", "RATE=200")
+    res["notes"] = "runs " + " ".join(runs)
+    res["run"] = ",".join(bad) or "-"
+    return not bad
+
+
+SCENARIOS = {
+    "S1": ("deploy-pilot v2 FAULT=none -> run ends pass", s1),
+    "S2": ("deploy-pilot v2 FAULT=latency -> fail on p99_latency, verdict + incident",
+           expect_fail("latency", "p99_latency", 8 * 60)),
+    "S3": ("deploy-pilot v2 FAULT=nobid -> fail on bid_rate",
+           expect_fail("nobid", "bid_rate", 8 * 60)),
+    "S4": ("deploy-pilot v2 FAULT=newlog -> metrics pass, new_error_logs fails, run fail", s4),
+    "S8": ("5x clean deploy with load spike -> no run ends fail", s8),
+}
+
+
+def write_report(results: list[dict]) -> None:
+    lines = [f"# Scenario report · {datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ}", "",
+             "| scenario | result | duration | run | notes |", "|---|---|---|---|---|"]
+    for r in results:
+        lines.append(f"| {r['id']} {r['title']} | {r['result']} | {r['secs']:.0f}s "
+                     f"| {r.get('run', '-')} | {r.get('notes', '')} |")
+    (OUT / "scenario-report.md").write_text("\n".join(lines) + "\n")
+
+
+def main(ids: list[str]) -> int:
+    results = []
+    for sid in ids:
+        title, fn = SCENARIOS[sid]
+        res = {"id": sid, "title": title}
+        log(f"=== {sid}: {title}")
+        t0 = time.time()
+        try:
+            reset()
+            res["result"] = "PASS" if fn(res) else "FAIL"
+        except Exception as e:  # timeout or API error is a failure, not a crash
+            res["result"], res["notes"] = "FAIL", f"{type(e).__name__}: {e}"
+        finally:
+            try:
+                reset()
+            except Exception as e:
+                log(f"final reset failed: {e}")
+        res["secs"] = time.time() - t0
+        log(f"{res['result']} {sid} run={res.get('run', '-')} {res.get('notes', '')}")
+        results.append(res)
+    write_report(results)
+    return 0 if all(r["result"] == "PASS" for r in results) else 1
+
+
+if __name__ == "__main__":
+    ids = sys.argv[1:] or ["S1", "S2", "S3", "S8"]
+    unknown = [i for i in ids if i not in SCENARIOS]
+    if unknown:
+        sys.exit(f"unknown scenario(s): {unknown}; known: {sorted(SCENARIOS)}")
+    sys.exit(main(ids))

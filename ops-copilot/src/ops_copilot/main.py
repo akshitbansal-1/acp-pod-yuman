@@ -9,7 +9,9 @@ from pydantic import BaseModel
 
 from .adapters.base import AdapterError
 from .context import build_context
+from .lint_config import check_config
 from .models import AlertEvent, TickEvent
+from .playbooks.deploy_verify import DeployVerify
 from .queue import EventQueue
 from .router import Router
 from .scheduler import run_scheduler
@@ -30,6 +32,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         ctx = build_context(settings)
+        stale = ctx.store.fail_stale_runs()
+        if stale:
+            logging.getLogger(__name__).warning("marked %d interrupted run(s) as error", stale)
+        prom = ctx.connectors.get("prometheus")
+        if prom and ctx.config.resolved:
+            ok, _ = await prom.healthcheck()
+            if ok:
+                errors, warnings = await check_config(ctx.config, prom)
+                for w in warnings:
+                    logging.getLogger(__name__).warning("config: %s", w)
+                if errors:
+                    raise RuntimeError("config check failed: " + "; ".join(errors))
+            else:
+                logging.getLogger(__name__).warning("prometheus unreachable; skipped config check")
+        ctx.deploy_verify = DeployVerify(ctx)
         ctx.queue = EventQueue(Router(ctx).handle, settings.workers)
         ctx.queue.start()
         sched = asyncio.create_task(run_scheduler(ctx.queue, settings.tick_s))
@@ -37,6 +54,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         yield
         sched.cancel()
         await ctx.queue.stop()
+        await ctx.deploy_verify.shutdown()
 
     app = FastAPI(title="ops-copilot", lifespan=lifespan)
 

@@ -1,0 +1,35 @@
+# Queries use ${var} substitution; every query must return a vector with a `track` label.
+request_rate:
+  query: sum by (track)(rate(${requests_metric}{${selector}}[${window}]))
+error_rate:
+  # `or ... * 0` keeps the track present when no 5xx series exists yet (otherwise the ratio vanishes)
+  query: |
+    (sum by (track)(rate(${requests_metric}{${selector},code=~"5.."}[${window}]))
+      or sum by (track)(rate(${requests_metric}{${selector}}[${window}])) * 0)
+    / sum by (track)(rate(${requests_metric}{${selector}}[${window}]))
+  bad: up
+  max_rel_change: 0.5
+  min_abs_change: 0.002
+  severity: critical
+p99_latency:
+  query: histogram_quantile(0.99, sum by (track, le)(rate(${latency_metric}_bucket{${selector}}[${window}])))
+  bad: up
+  max_rel_change: 0.15
+  min_abs_change: 0.005        # seconds
+  severity: critical
+bid_rate:
+  query: |
+    sum by (track)(rate(${bids_metric}{${selector}}[${window}]))
+    / sum by (track)(rate(${bid_requests_metric}{${selector}}[${window}]))
+  bad: down
+  max_rel_change: 0.03
+  min_abs_change: 0.01
+  severity: critical
+timeout_rate:
+  query: |
+    sum by (track)(rate(${timeouts_metric}{${selector}}[${window}]))
+    / sum by (track)(rate(${bid_requests_metric}{${selector}}[${window}]))
+  bad: up
+  max_rel_change: 0.5
+  min_abs_change: 0.002
+  severity: warning

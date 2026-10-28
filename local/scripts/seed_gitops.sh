@@ -9,4 +9,4 @@ git checkout -q -B main
 cp -R "$ROOT/local/gitops-seed/." .
 git add -A
 git diff --cached --quiet || { git commit -qm "seed gitops"; git push -q origin main; }
-kubectl apply -f "$ROOT/local/gitops-seed/argocd/"
+kubectl --context kind-ops-lab apply -f "$ROOT/local/gitops-seed/argocd/"

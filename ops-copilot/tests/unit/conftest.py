@@ -21,6 +21,7 @@ def config_dir(tmp_path):
     a = yaml.safe_load((d / "adapters.yaml").read_text())
     a["incident_platform"]["dir"] = str(tmp_path / "out" / "incidents")
     a["notifier"]["dir"] = str(tmp_path / "out" / "notifications")
+    a["out_dir"] = str(tmp_path / "out")
     a["connectors"] = {}
     (d / "adapters.yaml").write_text(yaml.safe_dump(a))
     return d

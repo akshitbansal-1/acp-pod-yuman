@@ -1,0 +1,6 @@
+signals_file: request_serving
+traffic_signal: request_rate
+min_pilot_rps: 5
+signals: [error_rate, p99_latency, bid_rate, timeout_rate]
+deploy_checks: [pilot_vs_master, new_error_logs, pod_health]
+verify: {warmup_s: 300, interval_s: 120, rounds: 15, fail_after_consecutive: 2}
