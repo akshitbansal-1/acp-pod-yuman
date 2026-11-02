@@ -1,7 +1,7 @@
 # PROGRESS
 
-Current milestone: **M4 done. Next: M5 (triage + AI investigator).**
-Last updated: 2026-11-02. Commit `63ab4b0` is M3+M4; everything below describes that state.
+Current milestone: **M5 done (fake and real model). Next: M6 (Airflow + DAG watch).**
+Last updated: 2026-11-02. Commit `63ab4b0` is M3+M4; M5 is uncommitted work on top of it.
 
 A new session should read, in this order: this file, then `docs/PLAN-REMAINING.md` (exact spec for
 M5 to M8, copied from the original plan), then `docs/AGENTIC-ROADMAP.md` (optional follow-up after M5).
@@ -44,12 +44,12 @@ Decisions made after the original plan (2026-11-02, user):
 | M2 ops-copilot skeleton, adapters, file sinks, API | done |
 | M3 deploy verification on metrics | done: S1, S2, S3, S8 pass |
 | M4 logs | done: S4 passes, S1-S3 re-pass with logs in the loop |
-| M5 triage + AI investigator | not started |
+| M5 triage + AI investigator | done: S5 passes in fake and anthropic mode, S2 AI note verified, S1-S4 pass |
 | M6 Airflow + DAG watch | not started (airflow release not installed) |
 | M7 pluggability proof | not started |
 | M8 hardening and handover | not started |
 
-Quality: 77 unit tests, `ruff` clean (`make ops-test`).
+Quality: 108 unit tests, `ruff` clean (`make ops-test`).
 
 ## 3. Resume the environment (after a reboot or a fresh terminal)
 ```
@@ -90,26 +90,45 @@ Flow: `POST /hooks/{source}` (`main.py`) -> source adapter `parse()` -> `Event` 
   `file_notifier` (`notifications/YYYY-MM-DD.md` + `.jsonl`).
 - **Connectors** (`connectors/`): prometheus (`query`, `query_range`), alertmanager (`active_alerts`),
   kubernetes (sync: `list_pods/events/nodes/deployments`), opensearch (`error_docs`, redacts `msg`).
-  Missing (still "not implemented yet" warnings at startup): `airflow` (M6), `gitea` (M5).
+  `gitea` (`commit_diff(sha)` via `/ops/gitops/commit/<sha>.diff`, unauthenticated; the API form
+  `/api/v1/repos/ops/gitops/git/commits/<sha>.diff` also works). Missing (still "not implemented yet"
+  warning at startup): `airflow` (M6). `opensearch` gained `search_docs(match, since, text, level)`.
 - **Config** (`config.py`): `adapters.yaml`, `signals/`, `archetypes/`, `services/`, `local.yaml`
   merged last when `OPS_LOCAL=1`. Resolved per service into `ResolvedService` (rendered PromQL, merged
   verify settings). A ConfigMap cannot hold paths, so `make ops-config` flattens `/` to `__` and the
   loader maps it back.
 - **Checks** (`checks/`, registry in `checks/__init__.py`, all through `run_check` with a 20 s timeout):
-  `pilot_vs_master`, `pod_health`, `new_error_logs`, `error_templates`. Context object is `RunContext`
-  (`checks/base.py`). Missing for M5: `recent_changes`, `firing_alerts`, `k8s_snapshot`.
+  `pilot_vs_master`, `pod_health`, `new_error_logs`, `error_templates`, `recent_changes` (always pass,
+  `kind="change"` evidence, `data.deploys[]` with `evidence_id`), `firing_alerts`, `k8s_snapshot`
+  (warn on abnormal pods or Warning events of the last 30 min). Context object is `RunContext`
+  (`checks/base.py`; now also carries `store`, `ignore_alerts`, and a `namespace` property).
 - **Playbooks**: `playbooks/deploy_verify.py` (`DeployVerify`, background asyncio task per pilot deploy:
   warmup, then rounds every interval; 2 consecutive `fail` rounds end early; verdict file under
   `deploys/<service>/<run_id>.md`; on `fail` opens `DeployVerificationFailed` incident; always
   notifies). A `master` deploy or a newer pilot deploy supersedes the open run. Runs left `running`
-  by a previous process are set to `error` at startup. `triage_alert` / `watch_dags` do not exist yet:
-  `Router._alert` still posts a placeholder note (M5 replaces it).
-- **Store** (`store.py`): SQLite tables `events`, `runs`, `feedback`. `recent_deploys(hours)` exists.
+  by a previous process are set to `error` at startup. On `fail`, after the verdict file, incident and
+  notification are written, `_ai_note` builds an `InvestigationContext` (last round's results, evidence
+  of all rounds, the deploy's gitops diff from Gitea as a `diff` evidence) and posts the investigator's
+  report as a SECOND note on the incident (plus its own notification). It never changes the verdict
+  and swallows its own errors. `playbooks/triage_alert.py` (`TriageAlert.handle`): dedup by fingerprint,
+  resolve, open incident, run `recent_changes firing_alerts k8s_snapshot error_templates` (and
+  `pilot_vs_master` only when the service has pilot pods) in parallel, post the deterministic
+  "Context" note + notify, then the investigator (if enabled and under the daily cap) and a second
+  note + notify. One `runs` row per triage (`playbook=triage_alert`, status `done`, `data.ai`).
+  `Router._alert` is gone; the router only skips `ignore_alerts` and calls `ctx.triage`.
+  `watch_dags` does not exist yet (M6).
+- **Store** (`store.py`): SQLite tables `events`, `runs`, `feedback`, `llm_usage` (daily cap:
+  `record_llm_run`, `llm_runs_today`). `recent_deploys(hours)` exists.
 - **API**: `/healthz /readyz /hooks/{source} /api/events /api/runs /api/runs/{id} /api/incidents
   /api/feedback /api/dev/tick` (dev tick only when `OPS_DEV=1`).
-- `investigator/` is an empty package; `models.py` has no Hypothesis/InvestigationReport yet; the
-  `anthropic` package is not a dependency yet; `settings.py` has no `OPS_LLM_*` settings yet (the
-  Deployment already sets `OPS_LLM_MODE=fake`).
+- **Investigator** (`investigator/`): `llm.py` (`InvestigationContext`, `Budget`, `LLMClient`,
+  `InvestigationError`), `fake_llm.py`, `anthropic_llm.py` (manual tool loop, 12 tool calls / 8 turns /
+  180 s, trace to `/ops-out/llm-traces/<run_id>.jsonl`, redacted), `tools.py` (7 read-only strict
+  tools; every result carries an `evidence_id` registered in the run's registry and is redacted),
+  `prompts.py`, `render.py` (drops unknown evidence ids and unsupported hypotheses), `run.py`
+  (`run_investigation`: daily cap, never raises). `AppContext.llm` is built from `OPS_LLM_MODE`
+  (`anthropic|fake|off`, default fake), `OPS_LLM_MODEL`, `OPS_LLM_EFFORT`, `OPS_LLM_MAX_RUNS_PER_DAY`.
+  `Hypothesis`/`InvestigationReport` are in `models.py`; `anthropic>=2.3.0` is a dependency.
 - Dummy workload: `local/dummy-adserver/app.py` (FAULT env: none, latency, errors, nobid, newlog,
   crash). GitOps seed in `local/gitops-seed/` (master 4 replicas + pilot 1 = about 20% pilot traffic).
   k6 runs 200 rps with `noConnectionReuse: true` (required for the traffic split).
@@ -139,7 +158,32 @@ fail after 2 consecutive failing rounds. Production-like defaults are in the arc
 - `make platform-up PROFILE=full` excludes airflow (`name!=airflow`) until M6.
 - ops-copilot Deployment uses strategy `Recreate` (SQLite on an RWO PVC).
 
+- M5 API parameters re-checked for `claude-sonnet-5-5` against the `claude-api` skill (SDK
+  `anthropic` 2.3.0): `thinking` is NOT sent (adaptive is the default; `disabled` and `budget_tokens` are
+  400); no `temperature`/`top_p`/`top_k` (non-default values 400); no forced `tool_choice` (`any`/`tool`
+  400; `strict: true` tools keep schema-valid arguments instead). Sent: `output_config={"effort":
+  "medium", "format": {"type": "json_schema", ...}}` (works together with tools) and, on
+  `client.beta.messages.create`, `betas=["server-side-fallback-2026-07-01"], fallbacks="default"`
+  (the only fallback form Sonnet 5.5 accepts, Claude API only). The report schema is hand-written
+  (closed objects) instead of `model_json_schema()` to keep `additionalProperties: false`.
+  Assistant `content` blocks are passed back unchanged (thinking blocks are tied to the model).
+- Triage sends two notifications per alert (context note, then AI note), so the first is never
+  delayed by the AI step. Alerts that resolve while their triage is still running leave later notes
+  on an already resolved incident (workers run in parallel); accepted for the lab.
+- `DeployVerify._publish` now returns the incident id (None unless verdict `fail`).
+- Gateway (Bifrost at `onedsp-aigateway.tools.inmobi.com/anthropic`): the request shapes were accepted
+  (200), but it does NOT enforce `output_config.format`: the model once returned a report without
+  `unknowns`. So parsing is tolerant (`next_steps`/`unknowns` default to `[]`, the JSON object is cut
+  out of the reply text) and the prompt asks for all four keys. Not verified whether the gateway honours
+  `fallbacks="default"` (no refusal occurred).
+- LLM budget lowered by the user (small inference): 4 tool calls, 4 turns, 90 s, `max_tokens` 4000
+  (plan said 12/8/180/16000), daily cap `OPS_LLM_MAX_RUNS_PER_DAY` default 10 (plan said 50).
+- `make ops-secrets` forwards only `ANTHROPIC_*` variables DEFINED in `.env` (never shell-inherited ones),
+  and skips `ANTHROPIC_API_KEY` when `ANTHROPIC_AUTH_TOKEN` is defined (the SDK prefers the API key).
+
 ## 7. Known gotchas
+- A synthetic `AdserverPodRestarting` alert left open blocks S5 (same fingerprint, the scenario waits for
+  the old incident to resolve). Resolve it first (POST the resolved fixture to `/hooks/alertmanager`).
 - Do not run `ops-reload`, helm installs, or `reset` while a scenario is running.
 - After a Mac reboot the Colima VM is stopped; see section 3. Kind node containers come back with it.
 - Fluent Bit stays 0/1 Ready until OpenSearch is up; harmless.
@@ -150,13 +194,23 @@ fail after 2 consecutive failing rounds. Production-like defaults are in the arc
   `ignore_alerts` rule is covered by a unit test only.
 - Local uv runs Python 3.13, the image 3.12: keep code compatible with both.
 
-## 8. Next step: M5
-Spec is in `docs/PLAN-REMAINING.md` (section M5). Order that worked well so far: write code and unit
-tests first (fake LLM, fake connectors), then `make ops-reload`, then run the scenario. For the
-real-model checks ask the user to set `ANTHROPIC_API_KEY` in `.env`, then `make ops-secrets` and set
-`OPS_LLM_MODE=anthropic` in the Deployment env (model `claude-sonnet-5-5`, effort `medium`; M5 gives
-the agent read-only tools only, no actions). After M5, the optional agent roadmap is in
-`docs/AGENTIC-ROADMAP.md`.
+## 8. Next step: M6 (Airflow + DAG watch), spec in `docs/PLAN-REMAINING.md`
+M5 verification (2026-11-02): fake mode S1-S5 pass (S1 on re-run, one noisy round the first time).
+Real model through the gateway (`claude-sonnet-5-5`, medium): S5 PASS (triage note lists the v2 pilot deploy,
+AI note cites it); S2 PASS, its AI note names the pilot p99 (0.144 s vs master 0.048 s) and cites existing
+evidence ids (the failing signal and the gitops diff, which shows `FAULT=latency`); no IPv4 in
+`local/out/llm-traces/*`. Total real usage for the whole M5 check: 11 API calls, about 4k output tokens.
+
+Where to see the LLM output (all under `local/out/`, mounted in the pod at `/ops-out`): the rendered AI note is
+the `## AI investigation` section of `incidents/INC-xxxx/incident.md` (also in `notifications/<date>.md`,
+titled `AI note · ...`); the raw per-turn API responses are `llm-traces/<run_id>.jsonl` (redacted, only in
+`anthropic` mode); run ids via `/api/runs?playbook=triage_alert|deploy_verify` (`data.ai.hypotheses`).
+
+Using the real model again: put `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` in `.env` (the agent must
+never read `.env`; checking key NAMES is fine, values are not), `make ops-secrets`, set `OPS_LLM_MODE=anthropic`
+in `local/manifests/ops-copilot/deployment.yaml`, `kubectl --context kind-ops-lab apply -f local/manifests/ops-copilot/`,
+`make ui-stop ui`. The Deployment is currently back on `fake` (no spend). User asked to keep inference
+small: do not run more real-model scenarios than needed.
 
 ## 9. Milestone history (checklists)
 - M0 [x] skeleton, Colima + kind + taint, helmfile (7 releases, tiers, pinned), `make seed`.
@@ -168,4 +222,6 @@ the agent read-only tools only, no actions). After M5, the optional agent roadma
   scenario runner. S1, S2, S3, S8 pass (S8: v2:warn v3-v6:pass, none fail).
 - M4 [x] OpenSearch + Dashboards + Fluent Bit (`logs-*` has `kubernetes.labels.track`), opensearch connector,
   redact + logtemplate, new_error_logs + error_templates, S4. S4 passes; S1-S3 re-pass.
+- M5 [x] checks `recent_changes firing_alerts k8s_snapshot`, `triage_alert`, investigator (fake + anthropic client,
+  tools, render), gitea connector, S5. Verified in fake and anthropic mode.
 - Scenario results history: `local/out/scenario-report.md` (last invocation only).

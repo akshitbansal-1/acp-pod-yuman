@@ -10,6 +10,7 @@ dependencies = [
   "pyyaml>=6",
   "jsonpath-ng>=1.6",
   "kubernetes>=30",
+  "anthropic>=2.3.0",
 ]
 
 [dependency-groups]

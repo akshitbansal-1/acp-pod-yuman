@@ -51,3 +51,16 @@ class CheckResult(BaseModel):
     summary: str
     evidence: list[Evidence] = []
     data: dict[str, Any] = {}
+
+
+class Hypothesis(BaseModel):
+    title: str
+    confidence: Literal["low", "medium", "high"]
+    evidence_ids: list[str]          # must reference Evidence.id values from this run
+
+
+class InvestigationReport(BaseModel):
+    summary: str                     # 1-3 sentences
+    hypotheses: list[Hypothesis]
+    next_steps: list[str] = []
+    unknowns: list[str] = []

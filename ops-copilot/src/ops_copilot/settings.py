@@ -10,6 +10,10 @@ class Settings:
     dev: bool
     tick_s: int
     workers: int = 4
+    llm_mode: str = "fake"          # anthropic | fake | off
+    llm_model: str = "claude-sonnet-5-5"
+    llm_effort: str = "medium"
+    llm_max_runs_per_day: int = 10
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -20,4 +24,8 @@ class Settings:
             local=e.get("OPS_LOCAL") == "1",
             dev=e.get("OPS_DEV") == "1",
             tick_s=int(e.get("OPS_TICK_S", "300")),
+            llm_mode=e.get("OPS_LLM_MODE", "fake"),
+            llm_model=e.get("OPS_LLM_MODEL", "claude-sonnet-5-5"),
+            llm_effort=e.get("OPS_LLM_EFFORT", "medium"),
+            llm_max_runs_per_day=int(e.get("OPS_LLM_MAX_RUNS_PER_DAY", "10")),
         )

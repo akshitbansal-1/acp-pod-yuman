@@ -48,14 +48,19 @@ def test_deploy_event_recorded(client, out_dir):
 
 def test_alert_opens_incident_once_and_resolves(client, out_dir):
     post(client, "alertmanager", "alertmanager/firing.json")
-    wait_for(lambda: (out_dir / "incidents/INC-0001/incident.md").exists())
+    inc_md = out_dir / "incidents/INC-0001/incident.md"
+    wait_for(lambda: inc_md.exists() and "AI investigation" in inc_md.read_text())
     post(client, "alertmanager", "alertmanager/firing.json")  # repeat notification
     post(client, "alertmanager", "alertmanager/resolved.json")
     wait_for(lambda: client.get("/api/incidents", params={"status": "resolved"}).json())
     incs = client.get("/api/incidents").json()
     assert [i["id"] for i in incs] == ["INC-0001"]
-    assert "Placeholder" in (out_dir / "incidents/INC-0001/incident.md").read_text()
-    assert len(read_jsonl(out_dir / "notifications/notifications.jsonl")) == 2
+    text = inc_md.read_text()
+    assert "## Context" in text and "recent_changes" in text and "Placeholder" not in text
+    # context note, AI note, resolved
+    assert len(read_jsonl(out_dir / "notifications/notifications.jsonl")) == 3
+    [run] = client.get("/api/runs", params={"playbook": "triage_alert"}).json()
+    assert run["status"] == "done"
 
 
 def test_watchdog_never_opens_incident(client, out_dir):

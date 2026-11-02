@@ -16,7 +16,15 @@ class RunContext:
     connectors: dict
     run_id: str
     links: dict = field(default_factory=dict)
+    store: Any = None
+    ignore_alerts: frozenset = frozenset()
     _n: int = 0
+
+    @property
+    def namespace(self) -> str | None:
+        """Namespace under investigation: the alert's own label, else the service's."""
+        ns = getattr(self.event, "labels", {}).get("namespace")
+        return ns or (self.service.match.get("namespace") if self.service else None)
 
     def evidence(self, kind: str, summary: str, link: str | None = None,
                  command: str | None = None) -> Evidence:

@@ -6,6 +6,7 @@ from .adapters.sources.argocd import ArgoCDSource
 from .adapters.sources.cdevents import CDEventsSource
 from .adapters.sources.generic import GenericSource
 from .connectors.alertmanager import AlertmanagerConnector
+from .connectors.gitea import GiteaConnector
 from .connectors.kubernetes import KubernetesConnector
 from .connectors.opensearch import OpenSearchConnector
 from .connectors.prometheus import PrometheusConnector
@@ -23,4 +24,5 @@ CONNECTORS = {
     "alertmanager": AlertmanagerConnector,
     "kubernetes": KubernetesConnector,
     "opensearch": OpenSearchConnector,
+    "gitea": GiteaConnector,
 }

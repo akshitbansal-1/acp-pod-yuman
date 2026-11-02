@@ -46,6 +46,30 @@ class OpenSearchConnector:
                          "track": s.get("kubernetes", {}).get("labels", {}).get("track")})
         return docs, res["hits"]["total"]["value"]
 
+    async def search_docs(self, match: dict, since: datetime, text: str = "", level: str = "",
+                          size: int = 200) -> tuple[list[dict], int]:
+        """Docs of one service, newest first, optionally filtered by level and a phrase in
+        `msg`. Returns (docs, total hits); `msg` is redacted."""
+        flt = [
+            {"match_phrase": {"kubernetes.namespace_name": match["namespace"]}},
+            {"match_phrase": {"kubernetes.labels.app": match["app"]}},
+            {"range": {"@timestamp": {"gte": _iso(since)}}},
+        ]
+        if level:
+            flt.append({"match_phrase": {"level": level.upper()}})
+        if text:
+            flt.append({"match_phrase": {"msg": text}})
+        body = {"size": size, "track_total_hits": True, "sort": [{"@timestamp": "desc"}],
+                "_source": ["msg", "@timestamp", "kubernetes.labels.track"],
+                "query": {"bool": {"filter": flt}}}
+        res = await self._post(f"/{self.index}/_search", body)
+        docs = []
+        for h in res["hits"]["hits"]:
+            s = h["_source"]
+            docs.append({"ts": s.get("@timestamp"), "msg": redact(str(s.get("msg", ""))),
+                         "track": s.get("kubernetes", {}).get("labels", {}).get("track")})
+        return docs, res["hits"]["total"]["value"]
+
     async def healthcheck(self) -> tuple[bool, str]:
         try:
             async with httpx.AsyncClient(timeout=5) as c:

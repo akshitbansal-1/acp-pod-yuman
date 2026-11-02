@@ -6,10 +6,13 @@ from pathlib import Path
 
 from ..checks import CHECKS
 from ..checks.base import RunContext, run_check
-from ..models import AlertEvent, DeployEvent
+from ..investigator.llm import InvestigationContext
+from ..investigator.run import run_investigation, service_summary
+from ..models import AlertEvent, CheckResult, DeployEvent, Evidence
 
 log = logging.getLogger(__name__)
 ORDER = {"pass": 0, "skip": 0, "warn": 1, "error": 1, "fail": 2}
+MAX_DIFF_LINES = 300
 
 
 def _ts() -> str:
@@ -67,7 +70,8 @@ class DeployVerify:
     async def _run(self, run_id: str, event: DeployEvent, svc) -> None:
         store, cfg = self.ctx.store, svc.verify
         rc = RunContext(event=event, service=svc, connectors=self.ctx.connectors,
-                        run_id=run_id, links=self.ctx.config.links)
+                        run_id=run_id, links=self.ctx.config.links, store=store,
+                        ignore_alerts=frozenset(self.ctx.config.ignore_alerts))
         data = store.get_run(run_id)["data"]
         rounds, consecutive_fail = data["rounds"], 0
         try:
@@ -89,7 +93,9 @@ class DeployVerify:
                                        if verdict == "fail" else [])
             store.update_run(run_id, status=verdict, data=data, finished=True)
             self.active.pop(event.service, None)
-            await asyncio.to_thread(self._publish, run_id, event, data)
+            iid = await asyncio.to_thread(self._publish, run_id, event, data)
+            if iid:
+                await self._ai_note(rc, event, svc, data, iid)
         except asyncio.CancelledError:
             raise  # superseded: _supersede already recorded the status
         except Exception as e:
@@ -110,8 +116,10 @@ class DeployVerify:
         return "pass"
 
     # ---- outputs -------------------------------------------------------------------------
-    def _publish(self, run_id: str, event: DeployEvent, data: dict) -> None:
+    def _publish(self, run_id: str, event: DeployEvent, data: dict) -> str | None:
+        """Verdict file, incident on fail, notification. Returns the incident id (fail only)."""
         verdict, rounds = data["verdict"], data["rounds"]
+        iid = None
         md = self._markdown(run_id, event, data)
         out = self.ctx.config.out_dir / "deploys" / event.service
         out.mkdir(parents=True, exist_ok=True)
@@ -131,6 +139,47 @@ class DeployVerify:
             md = f"Incident: {iid}\n\n{md}"
         self.ctx.notifier.send(f"{event.service} pilot {event.version}", md, verdict)
         log.info("deploy_verify %s verdict=%s rounds=%d", run_id, verdict, len(rounds))
+        return iid
+
+    async def _ai_note(self, rc: RunContext, event: DeployEvent, svc, data: dict,
+                       iid: str) -> None:
+        """Second note on the incident: the investigator's report. Never changes the verdict."""
+        try:
+            rounds = data["rounds"]
+            results = [CheckResult.model_validate(r) for r in rounds[-1]["results"]]
+            registry = {e["id"]: Evidence(**e) for rd in rounds for r in rd["results"]
+                        for e in r["evidence"]}
+            diff = await self._deploy_diff(rc, event, registry)
+            deploys = await asyncio.to_thread(self.ctx.store.recent_deploys, 2)
+            ictx = InvestigationContext(
+                run_id=rc.run_id, service=event.service, service_summary=service_summary(svc),
+                trigger=(f"Pilot deploy of {event.service} {event.version} failed verification "
+                         f"(failing signals: {', '.join(data.get('failing_signals', [])) or '-'}). "
+                         "Checks decide pass/fail; explain why."),
+                results=results, registry=registry, rc=rc, store=self.ctx.store,
+                config=self.ctx.config, diff=diff,
+                recent_deploy_2h=any(d["service"] == event.service for d in deploys))
+            ai = await run_investigation(self.ctx, ictx)
+            if ai:
+                await asyncio.to_thread(self.ctx.incidents.post_note, iid, ai[0])
+                self.ctx.notifier.send(f"{event.service} pilot {event.version} · AI note",
+                                       f"Incident: {iid}\n\n{ai[0]}", "fail")
+        except Exception:
+            log.exception("AI note for %s failed", rc.run_id)
+
+    async def _deploy_diff(self, rc: RunContext, event: DeployEvent, registry: dict) -> str:
+        gitea = self.ctx.connectors.get("gitea")
+        if gitea is None or not event.revision:
+            return ""
+        try:
+            lines = (await gitea.commit_diff(event.revision)).splitlines()
+        except Exception as e:
+            log.warning("could not fetch deploy diff %s: %s", event.revision, e)
+            return ""
+        ev = rc.evidence("diff", f"gitops commit {event.revision[:8]} ({event.version} deploy)",
+                         command=f"git show {event.revision[:8]}")
+        registry[ev.id] = ev
+        return f"[{ev.id}] gitops commit diff\n" + "\n".join(lines[:MAX_DIFF_LINES])
 
     @staticmethod
     def _markdown(run_id: str, event: DeployEvent, data: dict) -> str:

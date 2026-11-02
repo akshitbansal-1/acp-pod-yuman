@@ -13,6 +13,7 @@ export REPO_ROOT
 
 -include .env
 export
+ANTHROPIC_FROM_ENV_FILE := $(foreach v,ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL,$(if $(filter file,$(origin $(v))),$(v)))
 
 .PHONY: logs-setup scenario lint-config ops-image ops-config ops-secrets ops-up ops-reload ops-test adserver-image seed-gitops k6 deploy-pilot promote reset load prereqs colima-up cluster-up platform-up seed ui ui-stop down nuke all
 
@@ -115,8 +116,13 @@ ops-config:
 
 ops-secrets:
 	$(KUBECTL) apply -f local/manifests/ops-copilot/namespace.yaml
-	$(KUBECTL) -n ops create secret generic ops-copilot-secrets \
-	  --from-literal=ANTHROPIC_API_KEY="$$ANTHROPIC_API_KEY" \
+	@# Only ANTHROPIC_* defined in .env are forwarded (never the ones inherited from the shell, which can
+	@# be another tool's credentials). The SDK prefers ANTHROPIC_API_KEY over ANTHROPIC_AUTH_TOKEN, so
+	@# with a gateway token the API key is not forwarded.
+	args=""; for v in $(ANTHROPIC_FROM_ENV_FILE); do \
+	  [ "$$v" = ANTHROPIC_API_KEY ] && [ -n "$(filter ANTHROPIC_AUTH_TOKEN,$(ANTHROPIC_FROM_ENV_FILE))" ] && continue; \
+	  [ -n "$${!v}" ] && args="$$args --from-literal=$$v=$${!v}"; done; \
+	$(KUBECTL) -n ops create secret generic ops-copilot-secrets $$args \
 	  --from-literal=AIRFLOW_USER="$$AIRFLOW_USER" --from-literal=AIRFLOW_PASSWORD="$$AIRFLOW_PASSWORD" \
 	  --dry-run=client -o yaml | $(KUBECTL) apply -f -
 

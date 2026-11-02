@@ -131,6 +131,35 @@ def s4(res: dict):
             and incident_for(run["id"]) is not None)
 
 
+def open_incidents(name: str) -> list[dict]:
+    return [i for i in get(f"{OPS}/api/incidents") if i["name"] == name and i["status"] == "open"]
+
+
+def s5(res: dict):
+    """Crash fault: restarts alert -> incident whose triage note lists the v2 pilot deploy as a
+    recent change and whose AI note cites it."""
+    wait_for(lambda: not open_incidents("AdserverPodRestarting"), 600, 15,
+             "previous AdserverPodRestarting incident to resolve")
+    t0 = deploy("v2", "crash").strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def incident():
+        for i in open_incidents("AdserverPodRestarting"):
+            if i["opened_at"] >= t0:
+                return i
+        return None
+    inc = wait_for(incident, 10 * 60, 15, "AdserverPodRestarting incident")
+    res["run"] = inc["id"]
+    path = OUT / "incidents" / inc["id"] / "incident.md"
+    wait_for(lambda: "## AI investigation" in path.read_text(), 8 * 60, 10, "AI note")
+    text = path.read_text()
+    triage, ai = text.split("## AI investigation", 1)
+    recent = triage.split("### recent_changes", 1)[-1].split("###", 1)[0]
+    cites = [ln for ln in ai.splitlines() if "pilot v2" in ln and ln.startswith("- **ev")]
+    res["notes"] = (f"incident={inc['id']} recent_changes_lists_v2={'pilot v2' in recent} "
+                    f"ai_cites_deploy={bool(cites)}")
+    return "pilot v2" in recent and bool(cites)
+
+
 def s8(res: dict):
     bad, runs = [], []
     try:
@@ -162,6 +191,8 @@ SCENARIOS = {
     "S3": ("deploy-pilot v2 FAULT=nobid -> fail on bid_rate",
            expect_fail("nobid", "bid_rate", 8 * 60)),
     "S4": ("deploy-pilot v2 FAULT=newlog -> metrics pass, new_error_logs fails, run fail", s4),
+    "S5": ("deploy-pilot v2 FAULT=crash -> restarts incident, triage lists the deploy, AI note "
+           "cites it", s5),
     "S8": ("5x clean deploy with load spike -> no run ends fail", s8),
 }
 

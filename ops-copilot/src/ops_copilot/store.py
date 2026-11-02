@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS runs (
   started_at TEXT, finished_at TEXT, data TEXT);
 CREATE TABLE IF NOT EXISTS feedback (
   id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, rating TEXT, comment TEXT, ts TEXT);
+CREATE TABLE IF NOT EXISTS llm_usage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, ts TEXT);
 """
 
 
@@ -114,3 +116,13 @@ class Store:
     def add_feedback(self, run_id: str, rating: str, comment: str = "") -> None:
         self._exec("INSERT INTO feedback (run_id,rating,comment,ts) VALUES (?,?,?,?)",
                    (run_id, rating, comment, now()))
+
+    # llm usage (daily cap)
+    def record_llm_run(self, run_id: str) -> None:
+        self._exec("INSERT INTO llm_usage (run_id,ts) VALUES (?,?)", (run_id, now()))
+
+    def llm_runs_today(self) -> int:
+        midnight = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        rows = self._exec("SELECT COUNT(*) AS n FROM llm_usage WHERE ts>=?",
+                          (midnight.isoformat(),))
+        return rows[0]["n"]

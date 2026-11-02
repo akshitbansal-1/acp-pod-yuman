@@ -4,6 +4,8 @@ from typing import Any
 
 from . import registry
 from .config import Config
+from .investigator.anthropic_llm import AnthropicLLM
+from .investigator.fake_llm import FakeLLM
 from .settings import Settings
 from .store import Store
 
@@ -21,6 +23,8 @@ class AppContext:
     notifier: Any = None
     queue: Any = None
     deploy_verify: Any = None
+    triage: Any = None
+    llm: Any = None
 
 
 def build_context(settings: Settings) -> AppContext:
@@ -37,4 +41,16 @@ def build_context(settings: Settings) -> AppContext:
     ctx.notifier = registry.NOTIFIERS[nt["type"]](nt)
     for s in adapters.get("sources", []):
         ctx.sources[s["name"]] = registry.SOURCES[s["type"]](s, ctx)
+    ctx.llm = _build_llm(settings, config)
     return ctx
+
+
+def _build_llm(settings: Settings, config: Config):
+    if settings.llm_mode == "fake":
+        return FakeLLM()
+    if settings.llm_mode == "anthropic":
+        return AnthropicLLM(settings.llm_model, settings.llm_effort,
+                            config.out_dir / "llm-traces")
+    if settings.llm_mode != "off":
+        raise ValueError(f"OPS_LLM_MODE must be anthropic, fake or off, got {settings.llm_mode!r}")
+    return None
