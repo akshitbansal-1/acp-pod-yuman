@@ -3,7 +3,7 @@ REPO_ROOT := $(shell pwd)
 PROFILE ?= core
 COLIMA_PROFILE ?= ops-lab
 COLIMA_CPU ?= 6
-COLIMA_MEM ?= 12
+COLIMA_MEM ?= 10
 CLUSTER := ops-lab
 KCTX := kind-$(CLUSTER)
 # Every cluster call is pinned to the local kind cluster; never rely on the current context

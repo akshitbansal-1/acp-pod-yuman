@@ -1,75 +1,161 @@
 # PROGRESS
-Current milestone: M4 done, next M5
 
-## Checklist
-### M0
-- [x] Repo skeleton: .gitignore, .env.example, Makefile
-- [x] Colima start + sysctls; kind cluster from template; taint airflow node
-- [x] helmfile with 7 releases, tier labels, pinned versions; values for core releases
-- [x] make seed: Gitea admin + empty ops/gitops repo
+Current milestone: **M4 done. Next: M5 (triage + AI investigator).**
+Last updated: 2026-11-02. Commit `63ab4b0` is M3+M4; everything below describes that state.
 
-## Log
-- 2026-10-09: installed kind, helmfile, yq via brew; helm-diff needed --verify=false (Helm 4). Pinned chart versions.
+A new session should read, in this order: this file, then `docs/PLAN-REMAINING.md` (exact spec for
+M5 to M8, copied from the original plan), then `docs/AGENTIC-ROADMAP.md` (optional follow-up after M5).
 
-## Deviations from plan
-- Airflow chart pinned to 1.16.0 (Airflow 2.10.5); chart 1.17+ ships Airflow 3.x.
-- Helm is v4.3.0; helm-diff plugin installed with --verify=false.
-- Colima uses a dedicated profile `ops-lab` (variable COLIMA_PROFILE) so existing `default` VM is untouched.
-- seed also creates empty ops/dags repo (needed in M6; harmless).
-- Alertmanager chart default routes (Watchdog/InfoInhibitor) reference receiver "null"; added `null` receiver alongside ops-copilot in kube-prometheus-stack values.
-- 2026-10-09: M0 Done-when all verified: nodes labeled, gitea/argocd/monitoring pods Ready, UIs respond via make ui, hostPath /ops-out write visible on Mac.
-- Colima VM sized 6cpu/10GB (Mac has 16GB); previous `default` VM stopped (incl. container breathify-postgres) — restart with `colima start`.
-- Service names match plan defaults (gitea-http, argocd-server, kube-prometheus-stack-*).
-- buildx plugin exits 255 silently in the agent shell; Makefile builds with DOCKER_BUILDKIT=0 (legacy builder). Works fine for this simple image.
-- ArgoCD apps race on CreateNamespace on first sync; added retry policy to Applications.
-- 2026-10-09: M1 verified. Pilot share ~20% (30.7 vs 127 rps). deploy-pilot v2 latency: pilot p99 133ms vs master 44ms after ~2 min. reset returns both tracks to v1/none.
-- Note for M3: baseline p99 sits near 43ms but spikes toward ~100ms right after pod start (0.5% timeouts at 120ms); skip rounds during warmup.
+## 0. Rules for the implementing agent (from the original plan)
+- One milestone at a time, in order. Do not start the next until every "Done when" passes.
+- Decisions are final (stack below). If one blocks you, stop and ask the user.
+- Everything runs on the local kind cluster `ops-lab`. NEVER point anything at production.
+  The user's shell can have a production GKE kube context active; every `kubectl`/`helmfile` call in
+  the Makefile and scripts is pinned to `--context kind-ops-lab`. Keep it that way, and in your own
+  ad-hoc commands use `kubectl --context kind-ops-lab`.
+- All connectors read-only. Only `local/scripts/` change the cluster, and only when the user or the
+  scenario runner calls them.
+- Never commit secrets (`.env` is gitignored). Simplest code that passes. Log deviations here.
 
-### M1 (all done)
-- [x] dummy-adserver app + Dockerfile + unit tests per FAULT mode
-- [x] GitOps seed + Applications applied
-- [x] PodMonitor, PrometheusRule, k6
-- [x] deploy_pilot.sh, promote.sh, reset.sh; Make targets
+## 1. Locked stack
+Colima (profile `ops-lab`, 6 CPU / 10 GB, Mac has 16 GB) + kind `ops-lab` (3 nodes: control-plane,
+worker `pool=apps`, worker `pool=airflow-workers` tainted `dedicated=airflow:NoSchedule`) + Helm via
+helmfile. Gitea (sqlite) holds repos `ops/gitops` and `ops/dags`; ArgoCD watches `ops/gitops`;
+kube-prometheus-stack; Fluent Bit -> OpenSearch (+ Dashboards); Airflow 2.10.x later (chart 1.16.0).
+ops-copilot: Python 3.12 (image; local uv uses 3.13), FastAPI, httpx, pydantic v2, PyYAML,
+jsonpath-ng, kubernetes client, SQLite (stdlib, WAL), asyncio queue (no Celery/Redis/Kafka).
+Notifications and incidents are files under `local/out/` (mounted in the pod at `/ops-out`).
+LLM (M5): Claude API, model `claude-opus-5-5`, fake mode for tests.
 
-### M2
-- [x] Project setup: pyproject (uv), FastAPI app, settings, config loader (local.yaml merged last), registry, SQLite store (WAL), asyncio queue + 4 workers, scheduler
-- [x] Models (section 4, check/evidence only; investigator models come in M5)
-- [x] Source adapters argocd, alertmanager, cdevents, generic with fixture tests
-- [x] Sinks file_incidents, file_notifier; API endpoints
-- [x] Connectors prometheus, alertmanager, kubernetes + healthchecks; /readyz
-- [x] K8s manifests, ArgoCD notifications values, Alertmanager receiver
-- [x] Router: deploy -> record_change only; alert -> incident + placeholder note
+## 2. Status
+| Milestone | State |
+|---|---|
+| M0 platform (core profile) | done |
+| M1 dummy ad server, master/pilot, k6 | done |
+| M2 ops-copilot skeleton, adapters, file sinks, API | done |
+| M3 deploy verification on metrics | done: S1, S2, S3, S8 pass |
+| M4 logs | done: S4 passes, S1-S3 re-pass with logs in the loop |
+| M5 triage + AI investigator | not started |
+| M6 Airflow + DAG watch | not started (airflow release not installed) |
+| M7 pluggability proof | not started |
+| M8 hardening and handover | not started |
 
-- 2026-10-10: M2 built. 22 unit tests, ruff clean. ops-copilot deployed (make ops-up), /readyz all connectors OK (RBAC works).
-- ArgoCD trigger `oncePer: sync.revision` also fired for the *master* app on any commit (revision changes though nothing deployed) -> would wrongly supersede pilot verification in M3. Changed to `oncePer: operationState.finishedAt`.
-- ConfigMap cannot hold paths: `make ops-config` flattens config/ ("/" -> "__"), loader maps back.
-- IncidentPlatform gained `find_open(fingerprint)` and `list_incidents()` (needed for dedup / resolve / API).
-- ops-copilot Deployment uses strategy Recreate (SQLite on RWO PVC).
-- uv resolved Python 3.13 locally; image is 3.12.
+Quality: 77 unit tests, `ruff` clean (`make ops-test`).
 
-### M3
-- [x] Signal library, archetype, service file, `make lint-config` (also runs at ops-copilot startup)
-- [x] pilot_vs_master and pod_health checks (+ unit tests, fake Prometheus / fake pods)
-- [x] deploy_verify playbook (no logs, no AI), verdict files, notifications, DeployVerificationFailed incident
-- [x] Scenario runner local/scenarios/run.py (S1, S2, S3, S8); `make scenario S=S2`
-- [ ] S1, S2, S3, S8 pass against the cluster
-- 2026-10-10: M3 code written; 51 unit tests, ruff clean.
-- error_rate signal query changed vs plan: `(5xx rate or <total rate>*0) / total rate`. Plan's version drops the track entirely when no 5xx series exists (ratio vector empty), so the signal would be skipped exactly when things are healthy.
-- Verdict rule: fail = 2 consecutive failing rounds; warn = any warn/fail round (not consecutive) or no round could compare (insufficient traffic); pass otherwise. Plan only said "warn if any round warned"; a lone fail round that recovers is also reported as warn.
-- Runs left `running` by a previous process are marked `error` at startup.
-- `make ops-reload` breaks the :8080 port-forward; rerun `make ui-stop ui`.
+## 3. Resume the environment (after a reboot or a fresh terminal)
+```
+make colima-up          # starts Colima profile ops-lab, sysctls (vm.max_map_count, inotify) reapplied
+docker context show     # must print colima-ops-lab
+kubectl --context kind-ops-lab get nodes   # kind node containers restart with the VM
+make ui                 # port-forwards (see below); rerun `make ui-stop ui` after any ops-copilot redeploy
+```
+First-time image pulls are slow (OpenSearch image about 10 min). Pods can sit in Init/0/1 for a while.
+Before any scenario: `kubectl --context kind-ops-lab get pods -A` all Running, k6 pod Running, and
+`curl localhost:8080/readyz` shows prometheus, alertmanager, opensearch, kubernetes `ok`.
 
-### State at end of session (2026-10-10 ~11:10 UTC)
-- M3: S1, S2, S3 PASS. S8 was running in background (log /tmp/scen18.log, report local/out/scenario-report.md when done): iteration 1 done (rounds warn,pass x9 = not fail), iterations 2-5 pending.
-- M3 + M4 code is UNCOMMITTED in the repo. 76 unit tests pass, ruff clean.
-- M4 written locally, not deployed: util/redact.py, util/logtemplate.py, connectors/opensearch.py, checks new_error_logs + error_templates, archetype now lists new_error_logs, S4 in scenario runner, Makefile `logs-setup` + `platform-up PROFILE=full` (airflow excluded via name!=airflow).
-- M4 remaining: after S8 ends -> `make platform-up PROFILE=full`, `make ui-stop ui`, `make logs-setup`, confirm logs-* has kubernetes.labels.track, `make ops-reload`, `make lint-config`, run S4 then S1-S3.
-- Open risk: do not run ops-reload / helm installs while a scenario is running (it kills the verify runs).
-- 2026-10-28: S8 PASS (v2:warn v3..v6:pass, none fail). M3 done. Cluster VM was down after reboot; shell kube context pointed at a PRODUCTION GKE cluster, so every kubectl/helmfile call in Makefile, scripts and scenario runner is now pinned to `kind-ops-lab`.
-- Lab tuning (deviation): service overrides bid_rate max_rel_change 0.06 and timeout_rate max_rel_change 1.0 / min_abs 0.004. At ~40 pilot rps the archetype thresholds flapped (bid_rate -3.16% in S4, -3.3% in S2, S8 first run warn). Real faults: nobid -15%.
+Port-forwards from `make ui`: ops-copilot 8080, Dashboards 5601, OpenSearch 9200, ArgoCD 8081, Grafana
+3000, Gitea 3001, Prometheus 9090, Alertmanager 9093. `.env` (gitignored) holds
+`GITEA_ADMIN_PASSWORD` (local only), `ANTHROPIC_API_KEY` (EMPTY: ask the user to fill it before the
+real-model M5 checks), `AIRFLOW_USER/PASSWORD`.
 
-### M3 / M4 final
-- [x] S1, S2, S3, S8 pass (M3). S4 passes; S1-S3 re-run with logs in the loop and pass (M4).
-- [x] OpenSearch + Dashboards + Fluent Bit installed (`make platform-up PROFILE=full`, Airflow excluded); `logs-*` has dummy-adserver docs with `kubernetes.labels.track`; `make logs-setup` creates index pattern `logs`.
-- new_error_logs rate rule: flagged only if >= 3x master rate per request AND ~3 Poisson sigma above master's expected count (S1 flapped on 5 vs 7 baseline errors).
-- Slow first-time image pulls (opensearch 3.9.0 ~10 min); Fluent Bit readiness stays 0/1 for a while until OpenSearch is up.
+## 4. Make targets
+`prereqs colima-up cluster-up platform-up[PROFILE=core|full] seed ui ui-stop down nuke all`
+`adserver-image seed-gitops k6 deploy-pilot[V=,FAULT=] promote reset load[RATE=]`
+`ops-test ops-image ops-config ops-secrets ops-up ops-reload lint-config logs-setup scenario[S=]`
+- `make deploy-pilot V=v2 FAULT=latency|errors|nobid|newlog|crash|none` pushes to Gitea; ArgoCD takes
+  30 to 90 s to pick it up.
+- `make ops-reload` rebuilds the image (`DOCKER_BUILDKIT=0`), `kind load`s it, re-applies the flattened
+  ConfigMap and restarts the pod. It kills the :8080 port-forward and any running verify run.
+- `make scenario S=S2` or `python3 local/scenarios/run.py S1 S2 ...`; report in `local/out/scenario-report.md`.
+- `make lint-config` runs every resolved signal query against Prometheus (also runs at pod startup).
+
+## 5. How it works today (code map, `ops-copilot/src/ops_copilot/`)
+Flow: `POST /hooks/{source}` (`main.py`) -> source adapter `parse()` -> `Event` -> `store.save_event` ->
+`EventQueue` (4 workers) -> `Router.handle` (`router.py`).
+- **Sources** (`adapters/sources/`): `argocd` (version from the Deployment's `version` label via the
+  kubernetes connector, falls back to image tag; ignores track `base`), `alertmanager`, `cdevents`,
+  `generic` (JSONPath-driven, 422 naming missing fields). Registered in `registry.py`; configured in
+  `config/adapters.yaml`.
+- **Sinks** (`adapters/sinks/`): `file_incidents` (INC-0001 folders under `incidents/`; also
+  `record_change` -> `changes/changes.jsonl`; extra methods `find_open`, `list_incidents`),
+  `file_notifier` (`notifications/YYYY-MM-DD.md` + `.jsonl`).
+- **Connectors** (`connectors/`): prometheus (`query`, `query_range`), alertmanager (`active_alerts`),
+  kubernetes (sync: `list_pods/events/nodes/deployments`), opensearch (`error_docs`, redacts `msg`).
+  Missing (still "not implemented yet" warnings at startup): `airflow` (M6), `gitea` (M5).
+- **Config** (`config.py`): `adapters.yaml`, `signals/`, `archetypes/`, `services/`, `local.yaml`
+  merged last when `OPS_LOCAL=1`. Resolved per service into `ResolvedService` (rendered PromQL, merged
+  verify settings). A ConfigMap cannot hold paths, so `make ops-config` flattens `/` to `__` and the
+  loader maps it back.
+- **Checks** (`checks/`, registry in `checks/__init__.py`, all through `run_check` with a 20 s timeout):
+  `pilot_vs_master`, `pod_health`, `new_error_logs`, `error_templates`. Context object is `RunContext`
+  (`checks/base.py`). Missing for M5: `recent_changes`, `firing_alerts`, `k8s_snapshot`.
+- **Playbooks**: `playbooks/deploy_verify.py` (`DeployVerify`, background asyncio task per pilot deploy:
+  warmup, then rounds every interval; 2 consecutive `fail` rounds end early; verdict file under
+  `deploys/<service>/<run_id>.md`; on `fail` opens `DeployVerificationFailed` incident; always
+  notifies). A `master` deploy or a newer pilot deploy supersedes the open run. Runs left `running`
+  by a previous process are set to `error` at startup. `triage_alert` / `watch_dags` do not exist yet:
+  `Router._alert` still posts a placeholder note (M5 replaces it).
+- **Store** (`store.py`): SQLite tables `events`, `runs`, `feedback`. `recent_deploys(hours)` exists.
+- **API**: `/healthz /readyz /hooks/{source} /api/events /api/runs /api/runs/{id} /api/incidents
+  /api/feedback /api/dev/tick` (dev tick only when `OPS_DEV=1`).
+- `investigator/` is an empty package; `models.py` has no Hypothesis/InvestigationReport yet; the
+  `anthropic` package is not a dependency yet; `settings.py` has no `OPS_LLM_*` settings yet (the
+  Deployment already sets `OPS_LLM_MODE=fake`).
+- Dummy workload: `local/dummy-adserver/app.py` (FAULT env: none, latency, errors, nobid, newlog,
+  crash). GitOps seed in `local/gitops-seed/` (master 4 replicas + pilot 1 = about 20% pilot traffic).
+  k6 runs 200 rps with `noConnectionReuse: true` (required for the traffic split).
+
+Local verify settings (`config/local.yaml`): window 2m, warmup 120 s, interval 60 s, 10 rounds,
+fail after 2 consecutive failing rounds. Production-like defaults are in the archetype (300/120/15).
+
+## 6. Deviations from the plan (and why)
+- Airflow chart pinned to 1.16.0 (Airflow 2.10.5); newer charts ship Airflow 3.x.
+- Helm is v4.3.0; `helm-diff` installed with `--verify=false`.
+- Colima uses a dedicated profile `ops-lab` at 6 CPU / 10 GB (Mac has 16 GB); the user's `default`
+  VM was stopped (restart with `colima start` if wanted).
+- `buildx` exits 255 silently in the agent shell; Makefile builds with `DOCKER_BUILDKIT=0`.
+- ArgoCD Applications got a retry policy (first-sync namespace-creation race).
+- Alertmanager chart default routes need a `null` receiver; added next to `ops-copilot`.
+- ArgoCD notification trigger uses `oncePer: operationState.finishedAt` (not `sync.revision`), else it
+  also fires for the master app on every commit and would wrongly supersede pilot verification.
+- `error_rate` signal query adds `or ... * 0` so the track does not vanish when there are no 5xx.
+- Verdict rule: `fail` = 2 consecutive failing rounds; `warn` = any warn/fail round or no round could
+  compare (insufficient traffic); else `pass`.
+- Lab tuning in `config/services/dummy-adserver.yaml`: `bid_rate max_rel_change 0.06`, `timeout_rate
+  max_rel_change 1.0 / min_abs 0.004` (pilot sees only about 40 rps, so archetype thresholds flapped;
+  a real nobid fault moves bid_rate by about -15%).
+- `new_error_logs` flags a known template only if >= 3x master's rate per request AND about 3
+  Poisson sigma above master's expected count (otherwise small-count noise fails clean deploys).
+- `IncidentPlatform` gained `find_open()` and `list_incidents()`. `adapters.yaml` gained `out_dir`.
+- `make platform-up PROFILE=full` excludes airflow (`name!=airflow`) until M6.
+- ops-copilot Deployment uses strategy `Recreate` (SQLite on an RWO PVC).
+
+## 7. Known gotchas
+- Do not run `ops-reload`, helm installs, or `reset` while a scenario is running.
+- After a Mac reboot the Colima VM is stopped; see section 3. Kind node containers come back with it.
+- Fluent Bit stays 0/1 Ready until OpenSearch is up; harmless.
+- Baseline p99 spikes to about 100 ms right after pod start (0.5% timeouts at 120 ms); verification
+  warmup covers it.
+- The S1 baseline error template `client closed request id=<*>` appears on both tracks at 0.05%.
+- Watchdog is routed to the `null` receiver by Alertmanager, so it never reaches ops-copilot; the
+  `ignore_alerts` rule is covered by a unit test only.
+- Local uv runs Python 3.13, the image 3.12: keep code compatible with both.
+
+## 8. Next step: M5
+Spec is in `docs/PLAN-REMAINING.md` (section M5). Order that worked well so far: write code and unit
+tests first (fake LLM, fake connectors), then `make ops-reload`, then run the scenario. For the
+real-model checks ask the user to set `ANTHROPIC_API_KEY` in `.env`, then `make ops-secrets` and set
+`OPS_LLM_MODE=anthropic` in the Deployment env. After M5, the optional agent roadmap is in
+`docs/AGENTIC-ROADMAP.md`.
+
+## 9. Milestone history (checklists)
+- M0 [x] skeleton, Colima + kind + taint, helmfile (7 releases, tiers, pinned), `make seed`.
+- M1 [x] dummy-adserver + tests, GitOps seed + Applications, PodMonitor/PrometheusRule/k6, deploy/promote/reset
+  scripts. Verified: pilot share about 20%; v2 latency made pilot p99 133 ms vs master 44 ms; reset returns v1.
+- M2 [x] project setup, models, 4 source adapters + fixtures, sinks, API, 3 connectors + /readyz, k8s manifests,
+  router. Verified: pilot v2 deploy event + changes.jsonl line; crash fault opened INC-0001; Watchdog no incident.
+- M3 [x] signals/archetype/service config, lint-config, pilot_vs_master, pod_health, deploy_verify, verdict files,
+  scenario runner. S1, S2, S3, S8 pass (S8: v2:warn v3-v6:pass, none fail).
+- M4 [x] OpenSearch + Dashboards + Fluent Bit (`logs-*` has `kubernetes.labels.track`), opensearch connector,
+  redact + logtemplate, new_error_logs + error_templates, S4. S4 passes; S1-S3 re-pass.
+- Scenario results history: `local/out/scenario-report.md` (last invocation only).
