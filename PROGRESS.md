@@ -25,7 +25,16 @@ kube-prometheus-stack; Fluent Bit -> OpenSearch (+ Dashboards); Airflow 2.10.x l
 ops-copilot: Python 3.12 (image; local uv uses 3.13), FastAPI, httpx, pydantic v2, PyYAML,
 jsonpath-ng, kubernetes client, SQLite (stdlib, WAL), asyncio queue (no Celery/Redis/Kafka).
 Notifications and incidents are files under `local/out/` (mounted in the pod at `/ops-out`).
-LLM (M5): Claude API, model `claude-opus-5-5`, fake mode for tests.
+LLM (M5): Claude API, model `claude-sonnet-5-5` at `medium` effort (user decision 2026-11-02; the
+original plan said `claude-opus-5-5`), fake mode for tests.
+
+Decisions made after the original plan (2026-11-02, user):
+1. Investigator model is `claude-sonnet-5-5`, effort `medium` (configurable by env).
+2. Future human approval of agent actions goes through a Teams message with an approval link, built
+   behind an extensible approval-channel interface so other channels (Slack, email, a file channel for
+   the lab) can be added. Design is in `docs/AGENTIC-ROADMAP.md`; nothing of it is built.
+3. The agent has NO actions for now: read-only tools, output is notes only. This also parks the
+   roadmap's "agent advises on verification" and "approved actions" phases as shadow/design only.
 
 ## 2. Status
 | Milestone | State |
@@ -145,7 +154,8 @@ fail after 2 consecutive failing rounds. Production-like defaults are in the arc
 Spec is in `docs/PLAN-REMAINING.md` (section M5). Order that worked well so far: write code and unit
 tests first (fake LLM, fake connectors), then `make ops-reload`, then run the scenario. For the
 real-model checks ask the user to set `ANTHROPIC_API_KEY` in `.env`, then `make ops-secrets` and set
-`OPS_LLM_MODE=anthropic` in the Deployment env. After M5, the optional agent roadmap is in
+`OPS_LLM_MODE=anthropic` in the Deployment env (model `claude-sonnet-5-5`, effort `medium`; M5 gives
+the agent read-only tools only, no actions). After M5, the optional agent roadmap is in
 `docs/AGENTIC-ROADMAP.md`.
 
 ## 9. Milestone history (checklists)

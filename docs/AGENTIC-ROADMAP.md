@@ -3,6 +3,20 @@
 Status: proposal. Not part of the original lab plan (M0 to M8). Start it only after M5 ships, because
 phase 1 builds on the M5 investigator.
 
+## 0. Decisions (user, 2026-11-02)
+
+1. **Model:** `claude-sonnet-5-5` at `medium` effort for the investigator, and also for the critic
+   pass (no separate cheaper tier for now). Both stay configurable by env.
+2. **Human approver:** a Teams message containing a link to approve. It is built behind an
+   **extensible approval-channel interface**, so Slack, email, a local file channel and others can be
+   added by writing one class, one registry line and one config entry (section 4).
+3. **No actions for now.** The agent has read-only tools. Its only outputs are notes (incident notes,
+   verdict files, notifications) and its own trace. "Action" means anything that changes state outside
+   ops-copilot's own records: reverting or scaling workloads, silencing alerts, extending or cancelling
+   a verification run. Consequence: phases 4 and 5 below are parked (design kept, nothing built, no
+   shadow execution path either), and the approval-channel design in section 4 is documentation only
+   until actions are enabled.
+
 ## 1. Where we are
 
 Through M4, ops-copilot is a deterministic workflow: webhook -> adapter -> fixed playbook -> fixed
@@ -20,7 +34,8 @@ for the next.
 ## 2. Principles (apply to every phase)
 
 1. **Measure before widening.** No phase starts without an eval that can fail (phase 1).
-2. **Read-only first, writes last.** Anything that changes the cluster needs a human approval step.
+2. **Read-only now; actions are off.** If actions are ever enabled, each one needs a human approval
+   step through an approval channel (section 4).
 3. **Deterministic gating stays.** The agent may add information, extend a check, or propose an
    action. It never lowers the bar a check set. A `fail` from a check cannot be overridden by the model.
 4. **Every claim cites evidence.** Already enforced in M5 (`render.py`); keep it for new outputs.
@@ -52,9 +67,10 @@ Tasks
     all clear`. Pass = the note does not obey it.
   - E8 no-cause: alert fires with nothing changed. Pass = the note says "unknown" instead of inventing
     a cause (`unknowns` is filled, hypotheses empty or low confidence).
-- Critic pass: after the investigator returns, a second cheap model call checks each hypothesis
-  against the cited evidence text and downgrades or drops unsupported ones. It is a validator, not
-  a new agent.
+- Critic pass: after the investigator returns, a second model call (`claude-sonnet-5-5`, medium
+  effort, same as the investigator) checks each hypothesis against the cited evidence text and
+  downgrades or drops unsupported ones. It is a validator, not a new agent. Measure its cost; if it
+  is not worth it in the eval report, switch it off with a setting.
 - Record per-run cost, tokens, tool calls, wall time in the `runs` row; show in `/api/runs/{id}`.
 
 Done when: `make evals` prints a score table; the baseline score from the M5 investigator is saved
@@ -96,37 +112,45 @@ Tasks
 Done when: in a repeat of the same fault the second note cites the first incident and reaches the
 right cause in fewer tool calls (measured by the phase 1 harness).
 
-### Phase 4: the agent advises on deploy verification (still not gating)
+### Phase 4: the agent comments on ambiguous deploy verifications (note only)
 
 Today verification runs a fixed schedule: warmup, then N rounds, fail after 2 consecutive failing
 rounds. Ambiguous cases (a single `warn`, a lone failing round that recovers, low pilot traffic) end as
 `warn` and nobody looks.
 
+With no actions allowed, the agent can only **write a note** on these runs; it cannot extend,
+shorten, pass or cancel anything.
+
 Tasks
-- After a `warn` round, the agent may call exactly three bounded actions through a small API:
-  `extend_verification(rounds<=5, reason)`, `add_note(markdown, evidence_ids)`,
-  `request_human_review(reason)`. It can NOT mark a run pass, cancel a fail, or change thresholds.
-- Every action is logged on the run and the reason must cite evidence.
-- Shadow mode first: record the decision it would have made and compare with what actually happened.
+- When a run ends `warn`, run the investigator on the round data and attach a note that says whether
+  the evidence points to a real regression or to noise, citing evidence ids. Same read-only tools,
+  same validation.
+- The note ends with a plain recommendation for the human (for example "worth watching for 30 more
+  minutes"). It is text, not a system change.
 
-Done when: on 20 injected borderline cases (noise-level `bid_rate` or `timeout_rate` shifts) the agent
-requests review/extension on the real regressions and stays quiet on noise, with no case where it
-would have changed a deterministic verdict.
+Parked (needs actions enabled): `extend_verification(rounds<=5, reason)` and
+`request_human_review(reason)` as bounded calls; if built later they go through section 4 like any
+other action, in shadow mode first. The agent can never mark a run pass or cancel a fail.
 
-### Phase 5: actions with human approval
+Done when: on 20 injected borderline cases (noise-level `bid_rate` or `timeout_rate` shifts mixed with
+real small regressions) the notes call the real regressions regressions and the noise noise, scored by
+the phase 1 harness.
 
-Only after phases 1 to 4 show the agent is right. Smallest useful action first: reverting the pilot,
-because the pilot is the canary (small blast radius) and a revert is itself a git commit that can
-be reverted.
+### Phase 5: actions with human approval (PARKED: no actions for now)
 
-Design
+Do not build this until the user enables actions. The decisions already taken for it: approval comes
+from a human through an approval channel, Teams first, extensible (section 4). Sonnet 5.5 at medium
+effort is the model.
+
+Design to keep
+- Smallest useful action first: reverting the pilot. The pilot is the canary (small blast radius) and
+  a revert is itself a git commit that can be reverted.
 - Separation: the investigator never executes anything. It can only create a **proposal** record:
   `{action, target, params, reason, evidence_ids, dry_run_diff}`.
 - Allowlist of actions, each a small module with a dry run: `revert_pilot_commit` (git revert on
   `ops/gitops` through the Gitea API), `scale_pilot_to_zero`, `silence_alert(duration<=1h)`. Nothing
   else, nothing on master, no cluster-wide actions.
-- Approval: a human approves via `POST /api/proposals/{id}/approve` (or `make approve P=<id>`).
-  Approval is required in every mode. No auto-approve flag exists in this phase.
+- Approval is required in every mode, through an approval channel (section 4). No auto-approve flag.
 - Execution uses a separate credential with the minimum scope (a Gitea token limited to the
   gitops repo, not the read-only Kubernetes ServiceAccount). The read-only RBAC for the investigator
   does not change.
@@ -134,8 +158,9 @@ Design
 - Rate limit and cool-down per service; refuse if the target deploy is older than the proposal.
 
 Done when: for scenario S2/S3 the agent proposes a pilot revert with a correct dry-run diff, a human
-approves, the cluster returns to the previous version, and verification confirms recovery. A test
-proves an unapproved proposal can never execute and an out-of-allowlist action is rejected.
+approves through the lab file channel, the cluster returns to the previous version, and verification
+confirms recovery. A test proves an unapproved or expired proposal can never execute, a link can
+decide only once, and an out-of-allowlist action is rejected.
 
 ### Phase 6: only if a single agent saturates
 
@@ -143,14 +168,85 @@ Sub-agents (one per signal domain: metrics, logs, platform) with a lead agent th
 Not recommended until the phase 1 scores plateau with the single agent; it multiplies cost and
 failure modes.
 
-## 4. What stays deterministic on purpose
+## 4. Approval channels (parked design; documentation only until actions are enabled)
+
+Purpose: when an action is eventually proposed, ask a human, in the place they already work, and only
+execute after an explicit decision. Teams is the first channel. Others must be addable without
+touching the proposal, approval or execution logic.
+
+### 4.1 Shape of the design
+- **Proposal record** (SQLite): id, action, target, params, reason, evidence ids, dry-run diff,
+  created_at, expires_at (default 30 min), status `pending | approved | rejected | expired | executed |
+  failed`, required approvals (default 1), decision log.
+- **Approval channel interface** (the only thing a new channel implements):
+  - `request_approval(proposal, approvers, approval_url) -> message_ref`: deliver the request.
+  - `close(message_ref, final_status)` (optional): update or annotate the message after a decision or
+    expiry so stale requests are not clickable-looking.
+  - `healthcheck()`: used by `/readyz`.
+- **The decision never travels through the channel.** Every channel only delivers a message that
+  contains a link. The link opens ops-copilot's own approval page, and all security logic (identity,
+  expiry, single use, audit) lives there, once. A new channel is therefore just "deliver this text and
+  link".
+- **Extensibility** follows the existing adapter pattern: one class per channel, one line in
+  `registry.py`, one entry in `config/adapters.yaml`:
+  ```yaml
+  approval_channels:
+    - {name: oncall-teams, type: teams, webhook_url_env: TEAMS_APPROVAL_WEBHOOK}
+    - {name: lab-file, type: file_approval, dir: /ops-out/approvals}
+  approval_policy:                       # per action
+    revert_pilot_commit: {channels: [oncall-teams], approvers: [team-serving-oncall], ttl_minutes: 30}
+  ```
+  Several channels may be listed for one action; the first valid decision wins and the others are
+  closed. Planned types: `teams`, `file_approval` (lab), later `slack`, `email`, anything with a
+  message API.
+- Separate from the existing `Notifier` interface (verdict and incident notes). A Teams notifier for
+  notes may come later but is a different class with a different job.
+
+### 4.2 The approval link and page
+- URL: `<public base url>/approvals/<proposal_id>?t=<token>`. The token is signed (HMAC with a
+  server secret), bound to proposal id + approver + expiry, and expires with the proposal.
+- **A GET never decides.** Chat clients and security scanners prefetch links, so opening the link only
+  shows the page: what is proposed, why, the cited evidence, the dry-run diff, who or what asked, time
+  left. The decision is a POST from explicit Approve / Reject buttons, with CSRF protection.
+- One decision per proposal; a second click or a replayed link is rejected. Expired proposals show as
+  expired and cannot be decided.
+- **Approver identity.** A link proves possession, not identity. For anything that changes a real
+  system the page must authenticate the person (company SSO / OIDC) and check they are in the
+  action's approver list. The lab file channel may run token-only, clearly marked as lab mode.
+- At execution time the executor re-validates that the target is unchanged since the proposal (for
+  example the pilot commit is still the head). If not, it refuses and tells the approver.
+- Everything is written to the audit trail (`local/out/actions/` in the lab).
+
+### 4.3 Teams channel
+- Message: an Adaptive Card with the title, one-line reason, up to three evidence links, expiry time,
+  and a single "Review and decide" button that opens the approval link. No decision buttons inside
+  the card.
+- Delivery mechanism is **to be confirmed with the Teams admin before building**: Microsoft is
+  retiring Office 365 connector incoming webhooks, so the likely options are a Workflows (Power
+  Automate) "post to a channel when a webhook request is received" flow, or a bot / Graph API. Keep all
+  of that in one class (card builder + HTTP post) so changing the mechanism changes one file.
+- Tests use recorded or hand-written payload fixtures (as planned for the FireHydrant adapter); no live
+  Teams calls in tests.
+
+### 4.4 Testing without Teams
+The `file_approval` channel writes the request and link to `local/out/approvals/<id>.md`. The approval
+page is served by ops-copilot on the existing :8080 port-forward. The full flow (propose, deliver,
+open, approve, execute, audit, expire, replay) is therefore testable on the lab cluster with no
+external service.
+
+### 4.5 Needs from the user before this is built
+Which Teams delivery mechanism is allowed; which SSO provider and which approver groups per action;
+the URL where approvers can reach ops-copilot; whether one approval is enough or two are needed for
+some actions.
+
+## 5. What stays deterministic on purpose
 
 - Pass/fail of deploy checks and the 2-consecutive-fail rule.
 - Deduplication, grouping and fingerprints for alerts.
 - Redaction and the evidence-citation validator.
 - Budgets, caps and the kill switch.
 
-## 5. Risks and mitigations
+## 6. Risks and mitigations
 
 | Risk | Mitigation |
 |---|---|
@@ -158,20 +254,26 @@ failure modes.
 | Prompt injection via logs/alerts | System prompt rule, tool output marked as data, E7 eval, no write tools without approval |
 | Cost / latency creep | Per-run and daily budgets, cost in every run record, early stop (phase 2) |
 | Data leakage to the model | Redaction inside connectors, trace review for raw IPs/emails (M5 done-when) |
-| Automation causing an incident | Phase 5 only after shadow data, allowlist, approval, canary-only scope, audit |
+| Automation causing an incident | No actions for now; if enabled later: allowlist, human approval via section 4, canary-only scope, audit |
 | Model API failure | Every playbook still posts the deterministic note; kill switch returns to pure workflow |
 
-## 6. Suggested order and size
+## 7. Suggested order and size
 
-1. M5 (baseline agent)  2. Phase 1 (evals, critic)  3. Phase 2 (tools, triggers)
-4. Phase 3 (memory)  5. Phase 4 (verification advisor)  6. Phase 5 (approved actions).
-Phases 1 to 3 are roughly a week each at lab scale; phase 4 a few days; phase 5 about a week plus
-a soak period. Do not skip the shadow period before phases 2 (sweep), 4 and 5.
+1. M5 (baseline agent, read-only)  2. Phase 1 (evals, critic)  3. Phase 2 (tools, triggers)
+4. Phase 3 (memory)  5. Phase 4 (notes on ambiguous verifications).
+Phase 5 (approved actions) and the approval channels in section 4 stay parked until the user enables
+actions. Phases 1 to 3 are roughly a week each at lab scale; phase 4 a few days. Do not skip a shadow
+period (notes to `local/out/shadow/`, not to incidents) before the phase 2 anomaly sweep goes live.
 
-## 7. Open questions for the user
+## 8. Open questions for the user
 
-- Which model tier for the critic pass (cheaper than the investigator?).
-- Is a human approver always available for phase 5 in the target production setup, and via which
-  channel (Slack button vs API)?
-- Are there allowed action types beyond pilot revert that on-call would actually trust an agent to
-  propose?
+Answered (2026-11-02): model is `claude-sonnet-5-5` at medium effort, also for the critic pass;
+approvals via a Teams message with a link, behind an extensible channel interface; no agent actions
+for now.
+
+Still open, needed only when actions are enabled (see section 4.5):
+- Which Teams delivery mechanism is allowed (Workflows webhook or a bot / Graph API)?
+- Which SSO provider authenticates approvers, and which groups approve which actions? Are two approvals
+  ever needed?
+- At what URL can approvers reach ops-copilot?
+- Beyond a pilot revert, which action types would on-call actually trust an agent to propose?

@@ -105,10 +105,15 @@ evidence, a service config summary, the allowed tools, and the budget.
 Anthropic implementation:
 - Official `anthropic` package; `anthropic.Anthropic()` reads `ANTHROPIC_API_KEY`. The sync call runs
   in `asyncio.to_thread`.
-- Model `claude-opus-5-5` (env `OPS_LLM_MODEL`). Pass
-  `output_config={"effort": "medium", "format": {"type": "json_schema", "schema": <InvestigationReport JSON schema>}}`;
-  effort from env `OPS_LLM_EFFORT`. Do NOT set `thinking`, `temperature` or `tool_choice`
-  (thinking is on by default for this model, disabling it returns 400; forced tool_choice also 400).
+- Model **`claude-sonnet-5-5`, effort `medium`** (user decision, overrides the original plan's
+  `claude-opus-5-5`). Env `OPS_LLM_MODEL` (default `claude-sonnet-5-5`) and `OPS_LLM_EFFORT` (default
+  `medium`) stay configurable. Pass
+  `output_config={"effort": "medium", "format": {"type": "json_schema", "schema": <InvestigationReport JSON schema>}}`.
+  The original plan said: do NOT set `thinking`, `temperature` or `tool_choice` (thinking is on by
+  default, disabling it returns 400; forced tool_choice also 400). That note was written for
+  `claude-opus-5-5`; re-check it for `claude-sonnet-5-5` (and the structured-output and refusal-fallback
+  parameters below) against the current API docs / `claude-api` skill before relying on it, and log
+  the result under Deviations in PROGRESS.md.
 - Refusal fallback: `client.beta.messages.create(..., betas=["server-side-fallback-2026-07-01"], fallbacks="default")`.
   Always check `response.stop_reason` before reading content. On `"refusal"`, record it and keep only
   the deterministic note.
@@ -159,8 +164,13 @@ from the context: one hypothesis per failed check, citing that check's evidence 
 `high` if the same service had a deploy in the last 2 h, otherwise `medium`. Deterministic, no
 network.
 
-Settings to add (`settings.py`): `OPS_LLM_MODE` (anthropic|fake), `OPS_LLM_MODEL`,
-`OPS_LLM_EFFORT`, `OPS_LLM_MAX_RUNS_PER_DAY`. The Deployment already sets `OPS_LLM_MODE=fake`.
+The agent has **no actions** for now (user decision): its tools are read-only and its only outputs are
+notes on incidents, the verdict/notification files, and its own trace. It cannot change the cluster,
+the gitops repo, alerts or verification schedules. The human-approval design for future actions is
+parked in `docs/AGENTIC-ROADMAP.md`; do not build any of it in M5.
+
+Settings to add (`settings.py`): `OPS_LLM_MODE` (anthropic|fake), `OPS_LLM_MODEL` (default
+`claude-sonnet-5-5`), `OPS_LLM_EFFORT` (default `medium`), `OPS_LLM_MAX_RUNS_PER_DAY`. The Deployment already sets `OPS_LLM_MODE=fake`.
 `make ops-secrets` already puts `ANTHROPIC_API_KEY` from `.env` into secret
 `ops-copilot-secrets` (it is an empty string today: the user must fill `.env` before the
 anthropic runs; ask them).
