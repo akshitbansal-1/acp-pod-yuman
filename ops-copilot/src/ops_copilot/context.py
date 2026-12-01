@@ -4,10 +4,15 @@ from typing import Any
 
 from . import registry
 from .config import Config
+from .db.incidents import IncidentStore
+from .db.jobs import Jobs
+from .db.notifications import NotificationStore
+from .db.pool import open_pool
+from .db.store import Store
 from .investigator.anthropic_llm import AnthropicLLM
 from .investigator.fake_llm import FakeLLM
 from .settings import Settings
-from .store import Store
+from .worker.app import configure_worker
 
 log = logging.getLogger(__name__)
 
@@ -26,24 +31,33 @@ class AppContext:
     triage: Any = None
     watch_dags: Any = None
     llm: Any = None
+    jobs: Any = None
+    runner: Any = None
 
 
-def build_context(settings: Settings) -> AppContext:
+async def build_context(settings: Settings) -> AppContext:
     config = Config(settings.config_dir, local=settings.local)
-    ctx = AppContext(settings=settings, config=config, store=Store(settings.db_path))
-    adapters = config.adapters
-    for name, cfg in adapters.get("connectors", {}).items():
-        if name in registry.CONNECTORS:
-            ctx.connectors[name] = registry.CONNECTORS[name](cfg)
-        else:
-            log.warning("connector %s not implemented yet; skipped", name)
-    ip, nt = adapters["incident_platform"], adapters["notifier"]
-    ctx.incidents = registry.INCIDENT_PLATFORMS[ip["type"]](ip)
-    ctx.notifier = registry.NOTIFIERS[nt["type"]](nt)
-    for s in adapters.get("sources", []):
-        ctx.sources[s["name"]] = registry.SOURCES[s["type"]](s, ctx)
-    ctx.llm = _build_llm(settings, config)
-    return ctx
+    pool = await open_pool(settings.database_url)
+    try:
+        ctx = AppContext(settings=settings, config=config, store=Store(pool))
+        adapters = config.adapters
+        for name, cfg in adapters.get("connectors", {}).items():
+            if name in registry.CONNECTORS:
+                ctx.connectors[name] = registry.CONNECTORS[name](cfg)
+            else:
+                log.warning("connector %s not implemented yet; skipped", name)
+        ip, nt = adapters["incident_platform"], adapters["notifier"]
+        ctx.incidents = IncidentStore(ctx.store, registry.INCIDENT_PLATFORMS[ip["type"]](ip))
+        ctx.notifier = NotificationStore(ctx.store, registry.NOTIFIERS[nt["type"]](nt))
+        ctx.jobs = Jobs(ctx.store)
+        for s in adapters.get("sources", []):
+            ctx.sources[s["name"]] = registry.SOURCES[s["type"]](s, ctx)
+        ctx.llm = _build_llm(settings, config)
+        configure_worker(ctx)
+        return ctx
+    except BaseException:
+        await pool.close()
+        raise
 
 
 def _build_llm(settings: Settings, config: Config):

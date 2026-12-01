@@ -9,14 +9,24 @@ class FileNotifier:
         self.dir = Path(cfg["dir"])
         self._lock = threading.Lock()
 
-    def send(self, title: str, markdown: str, severity: str) -> None:
-        now = datetime.now(UTC)
-        ts = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-        header = f"## {ts} · {severity.upper()} · {title}"
+
+    def mirror(self, rows: list[dict]) -> None:
+        daily = {}
+        records = []
+        for row in rows:
+            created = row["created_at"]
+            if isinstance(created, str):
+                created = datetime.fromisoformat(created.replace("Z", "+00:00"))
+            created = created.astimezone(UTC)
+            ts = created.strftime("%Y-%m-%dT%H:%M:%SZ")
+            severity, title, markdown = row["severity"], row["title"], row["markdown"]
+            day = created.strftime("%Y-%m-%d")
+            daily.setdefault(day, []).append(
+                f"## {ts} · {severity.upper()} · {title}\n\n{markdown}\n\n")
+            records.append(json.dumps({"ts": ts, "severity": severity, "title": title,
+                                       "markdown": markdown}) + "\n")
         with self._lock:
             self.dir.mkdir(parents=True, exist_ok=True)
-            with open(self.dir / f"{now:%Y-%m-%d}.md", "a") as f:
-                f.write(f"{header}\n\n{markdown}\n\n")
-            with open(self.dir / "notifications.jsonl", "a") as f:
-                f.write(json.dumps({"ts": ts, "severity": severity, "title": title,
-                                    "markdown": markdown}) + "\n")
+            (self.dir / "notifications.jsonl").write_text("".join(records))
+            for day, entries in daily.items():
+                (self.dir / f"{day}.md").write_text("".join(entries))

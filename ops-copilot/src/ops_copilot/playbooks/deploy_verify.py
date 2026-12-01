@@ -1,14 +1,20 @@
 import asyncio
 import hashlib
 import logging
-from datetime import UTC, datetime
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+from psycopg.types.json import Jsonb
 
 from ..checks import CHECKS
 from ..checks.base import RunContext, run_check
-from ..investigator.llm import InvestigationContext
-from ..investigator.run import run_investigation, service_summary
-from ..models import AlertEvent, CheckResult, DeployEvent, Evidence
+from ..config import ResolvedService
+from ..db.incidents import IncidentStore
+from ..db.jobs import Jobs
+from ..db.notifications import NotificationStore
+from ..db.store import Store
+from ..models import AlertEvent, DeployEvent
 
 log = logging.getLogger(__name__)
 ORDER = {"pass": 0, "skip": 0, "warn": 1, "error": 1, "fail": 2}
@@ -41,68 +47,73 @@ class DeployVerify:
     def __init__(self, ctx, checks: dict | None = None):
         self.ctx = ctx
         self.checks = CHECKS if checks is None else checks
-        self.active: dict[str, tuple[str, asyncio.Task]] = {}
 
-    async def on_deploy(self, event: DeployEvent) -> None:
-        self._supersede(event.service)
-        svc = self.ctx.config.resolved.get(event.service)
-        if event.track != "pilot" or svc is None:
-            return
-        run_id = self.ctx.store.create_run(
-            "deploy_verify", event.service, "running",
-            {"event": event.model_dump(mode="json", exclude={"raw"}), "rounds": []})
-        task = asyncio.create_task(self._run(run_id, event, svc))
-        self.active[event.service] = (run_id, task)
+    async def on_deploy(self, event: DeployEvent, event_id: str | None = None) -> None:
+        async with self.ctx.store.pool.connection() as conn:
+            store = Store(self.ctx.store.pool, conn)
+            await store._exec("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                              ("deploy:" + event.service,))
+            await store._exec(
+                "UPDATE runs SET status='superseded',finished_at=now() "
+                "WHERE service=%s AND playbook='deploy_verify' AND status IN ('pending','running')",
+                (event.service,))
+            await store._exec(
+                "UPDATE jobs SET status='cancelled' WHERE status='queued' AND run_id IN "
+                "(SELECT id FROM runs WHERE service=%s AND status='superseded')", (event.service,))
+            svc = self.ctx.config.resolved.get(event.service)
+            if event.track != "pilot" or svc is None:
+                return
+            run_id = await store.create_run(
+                "deploy_verify", event.service, "pending",
+                {"event": event.model_dump(mode="json", exclude={"raw"}), "rounds": []},
+                trigger_event_id=event_id, profile_snapshot=asdict(svc))
+            await Jobs(store).enqueue(
+                "verify_round", run_id, {"n": 1},
+                due_at=event.started_at + timedelta(seconds=svc.verify["warmup_s"]),
+                unique_key=f"verify_round:{run_id}:1")
 
-    def _supersede(self, service: str) -> None:
-        entry = self.active.pop(service, None)
-        if entry:
-            run_id, task = entry
-            task.cancel()
-            self.ctx.store.update_run(run_id, status="superseded", finished=True)
 
-    async def shutdown(self) -> None:
-        tasks = [t for _, t in self.active.values()]
-        for t in tasks:
-            t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-
-    async def _run(self, run_id: str, event: DeployEvent, svc) -> None:
-        store, cfg = self.ctx.store, svc.verify
+    async def verify_round(self, job: dict) -> None:
+        run = await self.ctx.store.get_run(job["run_id"])
+        event = DeployEvent.model_validate(run["data"]["event"])
+        svc = ResolvedService(**run["profile_snapshot"])
         rc = RunContext(event=event, service=svc, connectors=self.ctx.connectors,
-                        run_id=run_id, links=self.ctx.config.links, store=store,
-                        ignore_alerts=frozenset(self.ctx.config.ignore_alerts))
-        data = store.get_run(run_id)["data"]
-        rounds, consecutive_fail = data["rounds"], 0
-        try:
-            await asyncio.sleep(cfg["warmup_s"])
-            for n in range(1, cfg["rounds"] + 1):
-                results = [(await run_check(self.checks[c], rc)).model_dump(mode="json")
-                           for c in svc.deploy_checks]
-                status = round_status(results)
-                rounds.append({"n": n, "at": _ts(), "status": status, "results": results})
-                store.update_run(run_id, data=data)
-                consecutive_fail = consecutive_fail + 1 if status == "fail" else 0
-                if consecutive_fail >= cfg["fail_after_consecutive"]:
+                        run_id=run["id"], links=self.ctx.config.links, store=self.ctx.store,
+                        ignore_alerts=frozenset(self.ctx.config.ignore_alerts),
+                        _n=run["evidence_seq"])
+        results = [(await run_check(self.checks[c], rc)).model_dump(mode="json")
+                   for c in svc.deploy_checks]
+        status, n = round_status(results), job["payload"]["n"]
+        async with self.ctx.jobs.transaction(job, self.ctx.settings.worker_id, complete=True) as tx:
+            if tx is None:
+                return
+            run = await tx.get_run(run["id"])
+            data, cfg = run["data"], svc.verify
+            if any(rd["n"] == n for rd in data["rounds"]):
+                return
+            rd = {"n": n, "at": _ts(), "status": status, "results": results}
+            data["rounds"].append(rd)
+            await tx._exec(
+                "INSERT INTO verify_rounds(run_id,n,at,status,results) VALUES (%s,%s,%s,%s,%s)",
+                (run["id"], n, datetime.now(UTC), status, Jsonb(results)))
+            consecutive = 0
+            for prior in reversed(data["rounds"]):
+                if prior["status"] != "fail":
                     break
-                if n < cfg["rounds"]:
-                    await asyncio.sleep(cfg["interval_s"])
-            verdict = self._verdict(rounds, consecutive_fail >= cfg["fail_after_consecutive"])
-            data["verdict"] = verdict
-            data["failing_signals"] = (sorted(set(breached_signals(rounds[-1]["results"])))
-                                       if verdict == "fail" else [])
-            store.update_run(run_id, status=verdict, data=data, finished=True)
-            self.active.pop(event.service, None)
-            iid = await asyncio.to_thread(self._publish, run_id, event, data)
-            if iid:
-                await self._ai_note(rc, event, svc, data, iid)
-        except asyncio.CancelledError:
-            raise  # superseded: _supersede already recorded the status
-        except Exception as e:
-            log.exception("deploy_verify run %s crashed", run_id)
-            data["error"] = f"{type(e).__name__}: {e}"
-            store.update_run(run_id, status="error", data=data, finished=True)
-            self.active.pop(event.service, None)
+                consecutive += 1
+            failed = consecutive >= cfg["fail_after_consecutive"]
+            if failed or n >= cfg["rounds"]:
+                data["verdict"] = self._verdict(data["rounds"], failed)
+                data["failing_signals"] = (sorted(set(breached_signals(results))) if failed else [])
+                await Jobs(tx).enqueue("verify_publish", run["id"],
+                                       unique_key=f"verify_publish:{run['id']}")
+            else:
+                await Jobs(tx).enqueue(
+                    "verify_round", run["id"], {"n": n + 1},
+                    due_at=datetime.now(UTC) + timedelta(seconds=cfg["interval_s"]),
+                    unique_key=f"verify_round:{run['id']}:{n + 1}")
+            await tx.update_run(run["id"], status="running", data=data, evidence_seq=rc._n)
+        log.info("verify_round run=%s n=%s status=%s", run["id"], n, status)
 
     @staticmethod
     def _verdict(rounds: list[dict], failed: bool) -> str:
@@ -116,56 +127,48 @@ class DeployVerify:
         return "pass"
 
     # ---- outputs -------------------------------------------------------------------------
-    def _publish(self, run_id: str, event: DeployEvent, data: dict) -> str | None:
-        """Verdict file, incident on fail, notification. Returns the incident id (fail only)."""
-        verdict, rounds = data["verdict"], data["rounds"]
-        iid = None
-        md = self._markdown(run_id, event, data)
+    async def verify_publish(self, job: dict) -> None:
+        async with self.ctx.jobs.transaction(job, self.ctx.settings.worker_id) as tx:
+            if tx is None:
+                return
+            run = await tx.get_run(job["run_id"])
+            data = run["data"]
+            event = DeployEvent.model_validate(data["event"])
+            verdict, iid = data["verdict"], data.get("incident")
+            md = self._markdown(run["id"], event, data)
+            if verdict == "fail":
+                if iid is None:
+                    alert = AlertEvent(
+                        source="deploy_verify", status="firing", name="DeployVerificationFailed",
+                        severity="critical", service=event.service,
+                        labels={"service": event.service, "track": event.track,
+                                "version": event.version, "run_id": run["id"]},
+                        annotations={"summary":
+                                     f"{event.service} pilot {event.version} failed verification"},
+                        fingerprint=hashlib.sha1(
+                            f"dvf:{event.service}:{run['id']}".encode()).hexdigest()[:16],
+                        starts_at=datetime.now(UTC))
+                    iid = await IncidentStore(tx).open_or_get(alert)
+                    data["incident"] = iid
+                await IncidentStore(tx).post_note(iid, md, "verdict", run["id"])
+            notification = f"Incident: {iid}\n\n{md}" if iid else md
+            await NotificationStore(tx).send(
+                f"{event.service} pilot {event.version}", notification, verdict, job["id"])
+            await tx.update_run(run["id"], data=data)
         out = self.ctx.config.out_dir / "deploys" / event.service
         out.mkdir(parents=True, exist_ok=True)
-        (out / f"{run_id}.md").write_text(md)
-        if verdict == "fail":
-            alert = AlertEvent(
-                source="deploy_verify", status="firing", name="DeployVerificationFailed",
-                severity="critical", service=event.service,
-                labels={"service": event.service, "track": event.track,
-                        "version": event.version, "run_id": run_id},
-                annotations={
-                    "summary": f"{event.service} pilot {event.version} failed verification"},
-                fingerprint=hashlib.sha1(f"dvf:{event.service}:{run_id}".encode()).hexdigest()[:16],
-                starts_at=datetime.now(UTC))
-            iid = self.ctx.incidents.open_or_get(alert)
-            self.ctx.incidents.post_note(iid, md)
-            md = f"Incident: {iid}\n\n{md}"
-        self.ctx.notifier.send(f"{event.service} pilot {event.version}", md, verdict)
-        log.info("deploy_verify %s verdict=%s rounds=%d", run_id, verdict, len(rounds))
-        return iid
+        await asyncio.to_thread((out / f"{run['id']}.md").write_text, md)
+        if iid:
+            await self.ctx.incidents.mirror(iid)
+        await self.ctx.notifier.deliver(job["id"])
+        async with self.ctx.jobs.transaction(job, self.ctx.settings.worker_id, complete=True) as tx:
+            if tx is None:
+                return
+            await tx.update_run(run["id"], status=verdict, finished=True)
+            if iid:
+                await Jobs(tx).enqueue("ai_note", run["id"], unique_key=f"ai_note:{run['id']}")
+        log.info("deploy_verify %s verdict=%s rounds=%d", run["id"], verdict, len(data["rounds"]))
 
-    async def _ai_note(self, rc: RunContext, event: DeployEvent, svc, data: dict,
-                       iid: str) -> None:
-        """Second note on the incident: the investigator's report. Never changes the verdict."""
-        try:
-            rounds = data["rounds"]
-            results = [CheckResult.model_validate(r) for r in rounds[-1]["results"]]
-            registry = {e["id"]: Evidence(**e) for rd in rounds for r in rd["results"]
-                        for e in r["evidence"]}
-            diff = await self._deploy_diff(rc, event, registry)
-            deploys = await asyncio.to_thread(self.ctx.store.recent_deploys, 2)
-            ictx = InvestigationContext(
-                run_id=rc.run_id, service=event.service, service_summary=service_summary(svc),
-                trigger=(f"Pilot deploy of {event.service} {event.version} failed verification "
-                         f"(failing signals: {', '.join(data.get('failing_signals', [])) or '-'}). "
-                         "Checks decide pass/fail; explain why."),
-                results=results, registry=registry, rc=rc, store=self.ctx.store,
-                config=self.ctx.config, diff=diff,
-                recent_deploy_2h=any(d["service"] == event.service for d in deploys))
-            ai = await run_investigation(self.ctx, ictx)
-            if ai:
-                await asyncio.to_thread(self.ctx.incidents.post_note, iid, ai[0])
-                self.ctx.notifier.send(f"{event.service} pilot {event.version} · AI note",
-                                       f"Incident: {iid}\n\n{ai[0]}", "fail")
-        except Exception:
-            log.exception("AI note for %s failed", rc.run_id)
 
     async def _deploy_diff(self, rc: RunContext, event: DeployEvent, registry: dict) -> str:
         gitea = self.ctx.connectors.get("gitea")

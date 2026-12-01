@@ -160,7 +160,7 @@ class ToolBox:
 
     async def t_recent_changes(self, hours_back: int) -> dict:
         hours = _clamp(hours_back, 1, 72)
-        deploys = await asyncio.to_thread(self.ctx.store.recent_deploys, hours)
+        deploys = await self.ctx.store.recent_deploys(hours)
         rows = [{"service": d["service"], "track": d["track"], "version": d["version"],
                  "at": d["started_at"], "revision": d.get("revision")} for d in deploys[:30]]
         ev = self._evidence("change", f"{len(deploys)} deploy(s) in the last {hours}h")

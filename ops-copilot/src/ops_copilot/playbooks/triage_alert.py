@@ -1,11 +1,16 @@
 import asyncio
 import logging
+from dataclasses import asdict
+
+from psycopg.types.json import Jsonb
 
 from ..checks import CHECKS
 from ..checks.base import RunContext, run_check
-from ..investigator.llm import InvestigationContext
+from ..config import ResolvedService
+from ..db.incidents import IncidentStore
+from ..db.jobs import Jobs
+from ..db.notifications import NotificationStore
 from ..investigator.render import render_findings
-from ..investigator.run import run_investigation, service_summary
 from ..models import AlertEvent, CheckResult
 
 log = logging.getLogger(__name__)
@@ -20,61 +25,83 @@ class TriageAlert:
         self.ctx = ctx
         self.checks = CHECKS if checks is None else checks
 
-    async def handle(self, a: AlertEvent) -> None:
-        inc, notifier = self.ctx.incidents, self.ctx.notifier
-        existing = await asyncio.to_thread(inc.find_open, a.fingerprint)
-        if a.status == "resolved":
-            if existing:
-                await asyncio.to_thread(inc.resolve, existing, f"Alert `{a.name}` resolved.")
-                notifier.send(f"{a.name} resolved ({a.service or 'unknown service'})",
-                              f"Incident {existing} resolved.", "info")
-            return
-        if existing:
-            return  # same fingerprint already tracked
-        iid = await asyncio.to_thread(inc.open_or_get, a)
-        run_id = self.ctx.store.create_run(
-            "triage_alert", a.service, "running",
-            {"alert": a.model_dump(mode="json", exclude={"raw"}), "incident": iid})
-        try:
-            await self._triage(a, iid, run_id)
-            self.ctx.store.update_run(run_id, status="done", finished=True)
-        except Exception as e:
-            log.exception("triage_alert %s crashed", run_id)
-            self.ctx.store.update_run(run_id, status="error", finished=True,
-                                      data={**self.ctx.store.get_run(run_id)["data"],
-                                            "error": f"{type(e).__name__}: {e}"})
+    async def handle(self, a: AlertEvent, event_id: str | None = None) -> None:
+        if event_id is None:
+            event_id = await self.ctx.store.save_event(a)
+        await self.ctx.jobs.enqueue(
+            "triage", payload={"alert": a.model_dump(mode="json", exclude={"raw"}),
+                               "event_id": event_id},
+            unique_key=f"triage:{event_id}" if event_id else None)
 
-    async def _triage(self, a: AlertEvent, iid: str, run_id: str) -> None:
+
+    async def run(self, job: dict) -> None:
+        a = AlertEvent.model_validate(job["payload"]["alert"])
+        iid = job["payload"].get("incident")
+        async with self.ctx.jobs.transaction(job, self.ctx.settings.worker_id) as tx:
+            if tx is None:
+                return
+            await tx._exec("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                           ("triage:" + a.fingerprint,))
+            inc = IncidentStore(tx)
+            existing = await inc.find_open(a.fingerprint)
+            if a.status == "resolved":
+                if existing:
+                    iid = existing
+                    await inc.resolve(iid, f"Alert `{a.name}` resolved.")
+                    await NotificationStore(tx).send(
+                        f"{a.name} resolved ({a.service or 'unknown service'})",
+                        f"Incident {iid} resolved.", "info", job["id"])
+                    await tx._exec("UPDATE jobs SET payload=%s WHERE id=%s",
+                                   (Jsonb({**job["payload"], "incident": iid}), job["id"]))
+            elif job["run_id"] is None:
+                if existing:
+                    return
+                iid = await inc.open_or_get(a)
+                svc = self.ctx.config.resolved.get(a.service)
+                rid = await tx.create_run(
+                    "triage_alert", a.service, "running",
+                    {"alert": a.model_dump(mode="json", exclude={"raw"}), "incident": iid},
+                    trigger_event_id=job["payload"].get("event_id"),
+                    profile_snapshot=asdict(svc) if svc else None)
+                await tx._exec("UPDATE jobs SET run_id=%s WHERE id=%s", (rid, job["id"]))
+                job["run_id"] = rid
+            else:
+                iid = (await tx.get_run(job["run_id"]))["data"]["incident"]
+        if a.status == "resolved":
+            if iid:
+                await self.ctx.incidents.mirror(iid)
+                await self.ctx.notifier.deliver(job["id"])
+            return
+        await self._triage(job, a, iid, job["run_id"])
+
+    async def _triage(self, job: dict, a: AlertEvent, iid: str, run_id: str) -> None:
         cfg, store = self.ctx.config, self.ctx.store
-        svc = cfg.resolved.get(a.service) if a.service else None
-        rc = RunContext(event=a, service=svc, connectors=self.ctx.connectors, run_id=run_id,
-                        links=cfg.links, store=store,
-                        ignore_alerts=frozenset(cfg.ignore_alerts))
-        names = [c for c in CONTEXT_CHECKS
-                 if c != "pilot_vs_master" or await self._has_pilot(rc)]
-        results = list(await asyncio.gather(*[run_check(self.checks[c], rc) for c in names]))
-        title = f"{a.name} · {a.service or 'unknown service'} · {iid}"
-        body = self._first_note(a, results)
-        await asyncio.to_thread(self.ctx.incidents.post_note, iid, body)
-        self.ctx.notifier.send(title, body, a.severity)
-        registry = {e.id: e for r in results for e in r.evidence}
-        ictx = InvestigationContext(
-            run_id=run_id, service=a.service, service_summary=service_summary(svc),
-            trigger=(f"Alert {a.name} ({a.severity}) firing on "
-                     f"{a.service or 'an unknown service'}. labels={a.labels} "
-                     f"annotations={a.annotations}"),
-            results=results, registry=registry, rc=rc, store=store, config=cfg,
-            recent_deploy_2h=_deployed_within(results, a.service, 2))
-        ai = await run_investigation(self.ctx, ictx)
-        data = {**store.get_run(run_id)["data"], "results": [r.model_dump(mode="json")
-                                                              for r in results],
-                "ai": None}
-        if ai:
-            note, kept = ai
-            await asyncio.to_thread(self.ctx.incidents.post_note, iid, note)
-            self.ctx.notifier.send(f"AI note · {title}", note, a.severity)
-            data["ai"] = {"hypotheses": kept}
-        store.update_run(run_id, data=data)
+        run = await store.get_run(run_id)
+        if "results" not in run["data"]:
+            svc = ResolvedService(**run["profile_snapshot"]) if run["profile_snapshot"] else None
+            rc = RunContext(event=a, service=svc, connectors=self.ctx.connectors, run_id=run_id,
+                            links=cfg.links, store=store, _n=run["evidence_seq"],
+                            ignore_alerts=frozenset(cfg.ignore_alerts))
+            names = [c for c in CONTEXT_CHECKS
+                     if c != "pilot_vs_master" or await self._has_pilot(rc)]
+            results = list(await asyncio.gather(*[run_check(self.checks[c], rc) for c in names]))
+            title = f"{a.name} · {a.service or 'unknown service'} · {iid}"
+            body = self._first_note(a, results)
+            async with self.ctx.jobs.transaction(job, self.ctx.settings.worker_id) as tx:
+                if tx is None:
+                    return
+                run = await tx.get_run(run_id)
+                data = {**run["data"], "results": [r.model_dump(mode="json") for r in results]}
+                await IncidentStore(tx).post_note(iid, body, "context", run_id)
+                await NotificationStore(tx).send(title, body, a.severity, job["id"])
+                await tx.update_run(run_id, data=data, evidence_seq=rc._n)
+        await self.ctx.incidents.mirror(iid)
+        await self.ctx.notifier.deliver(job["id"])
+        async with self.ctx.jobs.transaction(job, self.ctx.settings.worker_id, complete=True) as tx:
+            if tx is None:
+                return
+            await tx.update_run(run_id, status="done", finished=True)
+            await Jobs(tx).enqueue("ai_note", run_id, unique_key=f"ai_note:{run_id}")
 
     async def _has_pilot(self, rc: RunContext) -> bool:
         """pilot_vs_master only when the service has a contract and pilot pods exist."""

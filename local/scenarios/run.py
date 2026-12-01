@@ -84,7 +84,7 @@ def find_run(version: str, since: datetime) -> dict | None:
 def wait_run_done(version: str, since: datetime, timeout: float) -> dict:
     def done():
         r = find_run(version, since)
-        return r if r and r["status"] != "running" else None
+        return r if r and r["status"] not in ("pending", "running") else None
     return wait_for(done, timeout, 15, f"verify run for {version} to finish")
 
 
@@ -217,6 +217,33 @@ def s8(res: dict):
     return not bad
 
 
+def s9(res: dict):
+    since = deploy("v2", "latency")
+
+    def first_round():
+        run = find_run("v2", since)
+        if run and run["status"] in ("pending", "running") and len(run["data"]["rounds"]) == 1:
+            return run
+        return None
+
+    run = wait_for(first_round, 8 * 60, 2, "first persisted round")
+    rid = run["id"]
+    res["run"] = rid
+    restart = sh("bash", "local/scripts/restart_ops.sh").strip().splitlines()[-1]
+
+    def finished():
+        current = get(f"{OPS}/api/runs/{rid}")
+        return current if current["status"] not in ("pending", "running") else None
+
+    run = wait_for(finished, 8 * 60, 5, f"run {rid} to finish after restart")
+    rounds = [round_["n"] for round_ in run["data"]["rounds"]]
+    errors = get(f"{OPS}/api/runs?status=error&limit=1000")
+    res["notes"] = f"run={rid} rounds={rounds} restart={restart} errors={len(errors)}"
+    return (run["status"] == "fail" and len(rounds) >= 2
+            and rounds == list(range(1, len(rounds) + 1))
+            and "p99_latency" in run["data"].get("failing_signals", []) and not errors)
+
+
 SCENARIOS = {
     "S1": ("deploy-pilot v2 FAULT=none -> run ends pass", s1),
     "S2": ("deploy-pilot v2 FAULT=latency -> fail on p99_latency, verdict + incident",
@@ -229,6 +256,7 @@ SCENARIOS = {
     "S6": ("nodepool_full -> one DagCapacityOrSharedFailure incident (FailedScheduling, "
            "airflow-workers); tasks run again after nodepool_free", s6),
     "S8": ("5x clean deploy with load spike -> no run ends fail", s8),
+    "S9": ("restart after round 1 -> same run resumes and fails on p99_latency", s9),
 }
 
 

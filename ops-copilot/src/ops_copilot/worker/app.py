@@ -1,0 +1,23 @@
+"""Worker lifecycle hosted in the single API pod during P1."""
+from datetime import UTC, datetime, timedelta
+
+from ..playbooks.deploy_verify import DeployVerify
+from ..playbooks.triage_alert import TriageAlert
+from ..playbooks.watch_dags import WatchDags
+from .jobs import handlers
+from .runner import Runner
+
+
+def configure_worker(ctx) -> None:
+    ctx.deploy_verify = DeployVerify(ctx)
+    ctx.triage = TriageAlert(ctx)
+    ctx.watch_dags = WatchDags(ctx)
+    ctx.runner = Runner(ctx.store, handlers(ctx), ctx.settings.worker_id,
+                        ctx.settings.runner_concurrency, ctx.settings.lease_s)
+
+
+async def start_worker(ctx) -> None:
+    await ctx.jobs.enqueue(
+        "dag_watch_tick", unique_key="dag_watch_tick",
+        due_at=datetime.now(UTC) + timedelta(seconds=ctx.settings.tick_s))
+    ctx.runner.start()

@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace as NS
 
@@ -9,9 +10,9 @@ from ops_copilot.checks.base import RunContext
 from ops_copilot.checks.k8s_snapshot import K8sSnapshot, cpu_millis
 from ops_copilot.config import Config
 from ops_copilot.connectors.airflow import AirflowConnector
+from ops_copilot.db.jobs import Jobs
 from ops_copilot.models import AlertEvent, TickEvent
 from ops_copilot.playbooks.watch_dags import CAPACITY, WatchDags, build_alerts
-from ops_copilot.store import Store
 
 NOW = datetime(2026, 11, 2, 12, 0, tzinfo=UTC)
 CFG = {"stuck_min": 3, "slow_min": 2, "slow_factor": 3, "group_min_tasks": 3,
@@ -122,21 +123,36 @@ def test_groups_split_by_pool_and_fingerprint_ignores_counts():
 
 # ---- watch_dags playbook ------------------------------------------------------------------
 class Ctx:
-    def __init__(self, tmp_path, tis):
-        self.store = Store(str(tmp_path / "w.db"))
+    def __init__(self, store, tis):
+        self.store = store
+        self.jobs = Jobs(store)
         self.connectors = {"airflow": FakeAirflow(tis)}
-        self.config = NS(dag_watch=CFG)
-        self.settings = NS(tick_s=60)
+        self.config = NS(dag_watch=CFG, ignore_alerts=set())
+        self.settings = NS(tick_s=60, worker_id="test")
         self.queued = []
         self.queue = NS(put=lambda eid, e: self.queued.append(e))
 
 
 async def tick(w, at):
     await w.on_tick(TickEvent(at=at))
+    for _ in range(100):
+        claimed = await w.ctx.jobs.claim(w.ctx.settings.worker_id, 10)
+        ran_tick = False
+        for job in claimed:
+            if job["kind"] == "dag_watch_tick":
+                await w.run_tick(job)
+                ran_tick = True
+            else:
+                # This fixture isolates the watch; triage itself is covered by its job tests.
+                await w.ctx.jobs.mark_done(job, w.ctx.settings.worker_id)
+        if ran_tick:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("watch job did not become due")
 
 
-async def test_emits_once_dedups_and_resolves_when_cleared(tmp_path):
-    ctx = Ctx(tmp_path, [ti("a", "queued", queued=5), ti("b", "queued", queued=6),
+async def test_emits_once_dedups_and_resolves_when_cleared(pg_store):
+    ctx = Ctx(pg_store, [ti("a", "queued", queued=5), ti("b", "queued", queued=6),
                          ti("c", "queued", queued=7)])
     w = WatchDags(ctx)
     await tick(w, NOW)
@@ -151,8 +167,8 @@ async def test_emits_once_dedups_and_resolves_when_cleared(tmp_path):
     assert len(ctx.queued) == 2                                  # resolved once only
 
 
-async def test_failed_alert_is_never_auto_resolved_and_retries_make_one(tmp_path):
-    ctx = Ctx(tmp_path, [ti("report_03", "failed", end=0.2)])
+async def test_failed_alert_is_never_auto_resolved_and_retries_make_one(pg_store):
+    ctx = Ctx(pg_store, [ti("report_03", "failed", end=0.2)])
     w = WatchDags(ctx)
     await tick(w, NOW)
     ctx.connectors["airflow"].tis = [ti("report_03", "failed", end=0.2),
@@ -163,8 +179,8 @@ async def test_failed_alert_is_never_auto_resolved_and_retries_make_one(tmp_path
     assert [(e.name, e.status) for e in ctx.queued] == [("DagTaskFailed", "firing")]
 
 
-async def test_per_dag_alert_suppressed_while_capacity_alert_active(tmp_path):
-    ctx = Ctx(tmp_path, [ti("a", "queued", queued=5), ti("b", "queued", queued=6),
+async def test_per_dag_alert_suppressed_while_capacity_alert_active(pg_store):
+    ctx = Ctx(pg_store, [ti("a", "queued", queued=5), ti("b", "queued", queued=6),
                          ti("c", "queued", queued=7)])
     w = WatchDags(ctx)
     await tick(w, NOW)
@@ -173,8 +189,8 @@ async def test_per_dag_alert_suppressed_while_capacity_alert_active(tmp_path):
     assert [e.name for e in ctx.queued] == [CAPACITY]
 
 
-async def test_airflow_error_emits_and_resolves_nothing(tmp_path):
-    ctx = Ctx(tmp_path, [ti("a", "queued", queued=5), ti("b", "queued", queued=6),
+async def test_airflow_error_emits_and_resolves_nothing(pg_store):
+    ctx = Ctx(pg_store, [ti("a", "queued", queued=5), ti("b", "queued", queued=6),
                          ti("c", "queued", queued=7)])
     w = WatchDags(ctx)
     await tick(w, NOW)
@@ -184,6 +200,8 @@ async def test_airflow_error_emits_and_resolves_nothing(tmp_path):
     ctx.connectors["airflow"].task_instances = boom
     await tick(w, NOW + timedelta(minutes=1))
     assert len(ctx.queued) == 1
+    [job] = await pg_store._exec("SELECT * FROM jobs WHERE unique_key='dag_watch_tick'")
+    assert job["status"] == "queued" and job["payload"]["last_at"] == NOW.isoformat()
 
 
 def test_dag_watch_config_local_override():

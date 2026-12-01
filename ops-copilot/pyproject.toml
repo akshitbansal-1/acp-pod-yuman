@@ -11,6 +11,8 @@ dependencies = [
   "jsonpath-ng>=1.6",
   "kubernetes>=30",
   "anthropic>=2.3.0",
+  "psycopg[binary]>=3.2",
+  "psycopg-pool>=3.3.3",
 ]
 
 [dependency-groups]

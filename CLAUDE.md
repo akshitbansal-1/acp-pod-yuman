@@ -15,8 +15,7 @@ Read before working:
 4. `docs/PLAN-REMAINING.md` - original M5 and M6 spec (reference for current behaviour); M7 and M8 are replaced by PLAN-V2.
 5. `docs/AGENTIC-ROADMAP.md` - optional follow-up design (approval channels); nothing of it is built.
 
-The architecture and commands below describe the code as it runs today (v1).
-Update them as PLAN-V2 phases land.
+The architecture below describes the current P1 code. P2 and the later service split have not started.
 
 ## Hard rules
 
@@ -26,7 +25,7 @@ Update them as PLAN-V2 phases land.
 - All connectors are read-only.
   Only `local/scripts/` mutate the cluster, and only when the user or the scenario runner calls them.
 - Never read `.env` values (checking key names is fine).
-  It holds `GITEA_ADMIN_PASSWORD`, `ANTHROPIC_*`, `AIRFLOW_USER/PASSWORD`.
+  It holds `GITEA_ADMIN_PASSWORD`, `ANTHROPIC_*`, `AIRFLOW_USER/PASSWORD`, and `OPS_POSTGRES_PASSWORD`.
 - One milestone or phase at a time, in order; do every "Done when" check.
   Stack decisions (`PROGRESS.md` section 1, `docs/ARCHITECTURE-V2.md` section 1) are final: if one blocks you, ask the user.
   Log deviations in `PROGRESS.md`.
@@ -39,45 +38,69 @@ Update them as PLAN-V2 phases land.
 
 ## Commands
 
-ops-copilot (Python, managed with `uv`, run from `ops-copilot/`):
+ops-copilot (Python, managed with `uv`):
 ```bash
-make ops-test                                   # ruff check + pytest -q (from repo root)
-uv run pytest tests/unit/test_triage.py -q      # one file
-uv run pytest tests/unit/test_triage.py::test_name -q   # one test
-uv run ruff check .
+make test-db-up                                 # from repo root: start local test Postgres
+make ops-test                                   # from repo root: ruff + pytest
+cd ops-copilot && uv run pytest tests/unit/test_triage.py -q  # one file
 ```
-Unit tests need no cluster: `tests/unit/conftest.py` copies the real `config/` into a tmp dir, redirects sinks there, and clears `connectors`; HTTP is mocked with `respx`; fixtures in `tests/fixtures/payloads/`.
+Unit tests need no kind cluster, but need Docker and the test Postgres started by `make test-db-up`.
+`OPS_TEST_DATABASE_URL` can point to another test database; the default is the helper's
+`127.0.0.1:55432/ops_test`. Tests create isolated schemas. `tests/unit/conftest.py` copies the real
+`config/` into a tmp dir, redirects sinks there, and clears `connectors`; HTTP is mocked with
+`respx`; fixtures are in `tests/fixtures/payloads/`.
 
 Lab lifecycle (repo root):
 ```bash
 make colima-up && make ui            # resume after reboot; `make ui-stop ui` after any ops-copilot redeploy
+bash local/scripts/prepare_v2.sh     # P0/P1: run scenario servers only; Airflow and unused UIs stay off
+bash local/scripts/metrics_server_up.sh # install pinned lab Metrics Server; verify top nodes
+make db-up                           # create secrets and start lab Postgres
 make ops-reload                      # rebuild image (DOCKER_BUILDKIT=0), kind load, reapply ConfigMap, restart pod
-make ops-up                          # first deploy: image + config + secrets + manifests
+make ops-up                          # Postgres, image, config and one ops-copilot deployment
 make lint-config                     # run every resolved signal query against Prometheus (needs make ui)
 make scenario S=S2                   # acceptance scenario; report in local/out/scenario-report.md
 make deploy-pilot V=v2 FAULT=latency # FAULT: latency|errors|nobid|newlog|crash|none
 make reset                           # back to v1 on master and pilot
 ```
 Full target list and Airflow targets (`airflow-up`, `seed-dags`, `dag-fault`, `nodepool-full/free`) are in `Makefile` and `PROGRESS.md` section 4.
-Health check: `curl localhost:8080/readyz` must show every connector `ok` before a scenario.
+Health check: `curl localhost:8080/readyz` must show the phase's required connectors `ok` before a
+scenario. During P0/P1 Airflow is intentionally stopped, so its connector fails and the overall
+response is 503; S1-S5 require prometheus, alertmanager, opensearch, kubernetes and gitea healthy.
+Unused UIs stay stopped; `make ui` forwards ports but does not start workloads.
 
 ## Architecture (big picture)
 
-Request flow: `POST /hooks/{source}` (`main.py`) -> source adapter `parse()` -> `Event` -> `store.save_event` (SQLite) -> `EventQueue` (asyncio, 4 workers) -> `Router.handle` (`router.py`) -> playbook.
-A periodic `TickEvent` (`OPS_TICK_S`, or `/api/dev/tick` with `OPS_DEV=1`) drives polling playbooks.
+P1 is still one FastAPI deployment: `POST /hooks/{source}` (`main.py`) -> source adapter
+`parse()` -> async Postgres event store -> `EventQueue` -> `Router.handle` (`router.py`) ->
+playbook. Postgres owns events, runs, jobs, incidents, notes, notifications and alert state.
+`db/store.py` is the async repository; `db/incidents.py` and `db/notifications.py` persist records
+and render idempotent file mirrors. The schema initializes an empty POC database; it does not migrate
+v1 SQLite data. The old SQLite PVC is retained but no longer mounted.
+
+`worker/app.py` configures the runner inside the same pod. Jobs use Postgres `SKIP LOCKED` claims,
+180-second leases renewed every 30 seconds, and three attempts by default. Retry delays are
+30, 120, then 300 seconds when the configured attempt limit permits. A recurring `dag_watch_tick`
+job replaces the scheduler and persists its last tick time;
+`/api/dev/tick` with `OPS_DEV=1` can wake it. Kafka, separate capture/worker/API services and
+service-owned profiles remain future work.
 
 Pluggability: every external tool is a class chosen by a `type` string in `config/adapters.yaml`, mapped in `registry.py`.
 Adding a tool = one class + one line in `registry.py` + config.
 - Sources (`adapters/sources/`): turn webhook payloads into events (argocd, alertmanager, cdevents, JSONPath-driven `generic`).
-- Sinks (`adapters/sinks/`): incident platform and notifier; both write files under `local/out/` (mounted at `/ops-out` in the pod).
+- Sinks (`adapters/sinks/`): file mirrors for the Postgres incident and notification repositories, under `local/out/` (mounted at `/ops-out` in the pod).
 - Connectors (`connectors/`): read-only clients (prometheus, alertmanager, kubernetes, opensearch, gitea, airflow).
 
 Playbooks (`playbooks/`) are plain Python:
-- `deploy_verify` - background task per pilot deploy; rounds of checks comparing pilot vs master tracks; verdict file, incident on `fail`, then an AI note.
-- `triage_alert` - dedup, open incident, run context checks in parallel, deterministic note, then AI note.
+- `deploy_verify` - durable round, publish and AI jobs; evidence counters persist across rounds and restarts. It writes a verdict and opens an incident on `fail`.
+- `triage_alert` - dedup, open incident, run context checks in parallel, deliver the deterministic note, then enqueue the AI note.
 - `watch_dags` - on each tick, Airflow detectors in `checks/dag_checks.py` produce synthetic `AlertEvent`s that go through the same queue and triage path as external alerts.
 
 Checks (`checks/`, registered in `checks/__init__.py`) run via `run_check` with a timeout against a `RunContext` (`checks/base.py`) and return results with evidence ids.
+
+The lab secret supplies `OPS_DATABASE_URL`, generated from local `OPS_POSTGRES_PASSWORD`.
+The deployment sets `OPS_WORKER_ID` from the pod name, `OPS_LEASE_S=180`, and
+`OPS_RUNNER_CONCURRENCY=4`. `OPS_DB_PATH` is no longer used.
 
 Config layering (`config.py`): `signals/<file>.yaml` holds PromQL templates with `${var}` (each query must return a vector with a `track` label) -> `archetypes/` picks signals, deploy checks, verify settings -> `services/<name>.yaml` sets vars, overrides, match labels -> `local.yaml` merged last when `OPS_LOCAL=1`.
 Resolved per service into `ResolvedService`.

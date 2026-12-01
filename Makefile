@@ -2,7 +2,7 @@ SHELL := /bin/bash
 REPO_ROOT := $(shell pwd)
 PROFILE ?= core
 COLIMA_PROFILE ?= ops-lab
-COLIMA_CPU ?= 6
+COLIMA_CPU ?= 8
 COLIMA_MEM ?= 10
 CLUSTER := ops-lab
 KCTX := kind-$(CLUSTER)
@@ -15,7 +15,7 @@ export REPO_ROOT
 export
 ANTHROPIC_FROM_ENV_FILE := $(foreach v,ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL,$(if $(filter file,$(origin $(v))),$(v)))
 
-.PHONY: airflow-up airflow-setup seed-dags dag-fault nodepool-full nodepool-free logs-setup scenario lint-config ops-image ops-config ops-secrets ops-up ops-reload ops-test adserver-image seed-gitops k6 deploy-pilot promote reset load prereqs colima-up cluster-up platform-up seed ui ui-stop down nuke all
+.PHONY: db-up test-db-up test-db-check airflow-up airflow-setup seed-dags dag-fault nodepool-full nodepool-free logs-setup scenario lint-config ops-image ops-config ops-secrets ops-up ops-reload ops-test adserver-image seed-gitops k6 deploy-pilot promote reset load prereqs colima-up cluster-up platform-up seed ui ui-stop down nuke all
 
 prereqs:
 	@for b in colima docker docker-buildx kind kubectl helm helmfile uv jq yq; do \
@@ -122,7 +122,16 @@ nodepool-free:
 	local/scripts/nodepool_free.sh
 
 # ---- ops-copilot ----
-ops-test:
+db-up: ops-secrets
+	bash local/scripts/db_up.sh
+
+test-db-up:
+	bash local/scripts/test_db_up.sh
+
+test-db-check:
+	@cd ops-copilot && uv run python ../local/scripts/test_db_check.py
+
+ops-test: test-db-check
 	cd ops-copilot && uv run ruff check . && uv run pytest -q
 
 ops-image:
@@ -138,17 +147,9 @@ ops-config:
 
 ops-secrets:
 	$(KUBECTL) apply -f local/manifests/ops-copilot/namespace.yaml
-	@# Only ANTHROPIC_* defined in .env are forwarded (never the ones inherited from the shell, which can
-	@# be another tool's credentials). The SDK prefers ANTHROPIC_API_KEY over ANTHROPIC_AUTH_TOKEN, so
-	@# with a gateway token the API key is not forwarded.
-	args=""; for v in $(ANTHROPIC_FROM_ENV_FILE); do \
-	  [ "$$v" = ANTHROPIC_API_KEY ] && [ -n "$(filter ANTHROPIC_AUTH_TOKEN,$(ANTHROPIC_FROM_ENV_FILE))" ] && continue; \
-	  [ -n "$${!v}" ] && args="$$args --from-literal=$$v=$${!v}"; done; \
-	$(KUBECTL) -n ops create secret generic ops-copilot-secrets $$args \
-	  --from-literal=AIRFLOW_USER="$$AIRFLOW_USER" --from-literal=AIRFLOW_PASSWORD="$$AIRFLOW_PASSWORD" \
-	  --dry-run=client -o yaml | $(KUBECTL) apply -f -
+	@python3 local/scripts/ops_secrets.py
 
-ops-up: ops-image ops-config ops-secrets
+ops-up: db-up ops-image ops-config
 	$(KUBECTL) apply -f local/manifests/ops-copilot/
 	$(KUBECTL) -n ops rollout restart deploy/ops-copilot
 	$(KUBECTL) -n ops rollout status deploy/ops-copilot --timeout=180s

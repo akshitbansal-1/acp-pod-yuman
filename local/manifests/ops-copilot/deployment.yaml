@@ -1,22 +1,23 @@
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata: {name: ops-copilot-data, namespace: ops}
-spec:
-  accessModes: [ReadWriteOnce]
-  resources: {requests: {storage: 1Gi}}
----
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: ops-copilot, namespace: ops}
 spec:
   replicas: 1
-  strategy: {type: Recreate}   # SQLite on an RWO volume: never two writers
   selector: {matchLabels: {app: ops-copilot}}
   template:
     metadata: {labels: {app: ops-copilot}}
     spec:
       serviceAccountName: ops-copilot
       nodeSelector: {pool: apps}
+      initContainers:
+        - name: migrate
+          image: ops-copilot:dev
+          imagePullPolicy: IfNotPresent
+          command: [python, -m, ops_copilot.db.migrate]
+          env:
+            - name: OPS_DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: ops-copilot-secrets, key: OPS_DATABASE_URL}
       containers:
         - name: ops-copilot
           image: ops-copilot:dev
@@ -24,20 +25,21 @@ spec:
           ports: [{name: http, containerPort: 8080}]
           env:
             - {name: OPS_CONFIG_DIR, value: /config}
-            - {name: OPS_DB_PATH, value: /data/ops.db}
             - {name: OPS_LOCAL, value: "1"}
             - {name: OPS_DEV, value: "1"}
             - {name: OPS_TICK_S, value: "60"}
             - {name: OPS_LLM_MODE, value: fake}
+            - name: OPS_WORKER_ID
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - {name: OPS_LEASE_S, value: "180"}
+            - {name: OPS_RUNNER_CONCURRENCY, value: "4"}
             - {name: TZ, value: UTC}
-          envFrom: [{secretRef: {name: ops-copilot-secrets, optional: true}}]
+          envFrom: [{secretRef: {name: ops-copilot-secrets}}]
           readinessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 5}
           volumeMounts:
-            - {name: data, mountPath: /data}
             - {name: out, mountPath: /ops-out}
             - {name: config, mountPath: /config}
       volumes:
-        - {name: data, persistentVolumeClaim: {claimName: ops-copilot-data}}
         - {name: out, hostPath: {path: /ops-out, type: Directory}}
         - {name: config, configMap: {name: ops-copilot-config}}
 ---

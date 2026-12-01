@@ -1,4 +1,3 @@
-import asyncio
 from datetime import UTC, datetime
 
 from ..models import CheckResult
@@ -20,7 +19,7 @@ class RecentChanges:
         if store is None:
             return CheckResult(check=self.name, status="skip", summary="no store")
         svc = ctx.service.name if ctx.service else getattr(ctx.event, "service", None)
-        deploys = await asyncio.to_thread(store.recent_deploys, self.hours)
+        deploys = await store.recent_deploys(self.hours)
         deploys.sort(key=lambda d: d["service"] != svc)   # stable: same service first
         now, evidence, rows = datetime.now(UTC), [], []
         for d in deploys[:15]:

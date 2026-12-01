@@ -1,6 +1,6 @@
 # PROGRESS
 
-Current milestone: **v2 re-architecture planned (`docs/PLAN-V2.md`), not started; next is P0. M6 paused (built, S6 not verified; redone in PLAN-V2 P6).**
+Current milestone: **v2 P0 and P1 complete. P2 awaits user go-ahead. M6 paused (built, S6 not verified; redone in PLAN-V2 P6).**
 Last updated: 2026-12-01. M6 and the v2 design are preserved in the pre-P0 checkpoint commit.
 
 A new session should read, in this order: this file, then `docs/ARCHITECTURE-V2.md` (target design),
@@ -19,15 +19,16 @@ M5 and M6 spec, still the reference for how M5/M6 behave), then `docs/AGENTIC-RO
 - Never commit secrets (`.env` is gitignored). Simplest code that passes. Log deviations here.
 
 ## 1. Locked stack
-The v2 decisions below (2026-12-01) replace the SQLite and asyncio-queue parts of this section once
-PLAN-V2 phases land; until then this section describes the running code.
-Colima (profile `ops-lab`, 6 CPU / 10 GB, Mac has 16 GB) + kind `ops-lab` (3 nodes: control-plane,
+The v2 decisions below (2026-12-01) are landing phase by phase. Current runtime is P1: a monolith
+with Postgres state/jobs and in-process intake; Kafka and the process split are still future work.
+Colima (profile `ops-lab`, 8 CPU / 10 GB, Mac has 16 GB) + kind `ops-lab` (3 nodes: control-plane,
 worker `pool=apps`, worker `pool=airflow-workers` tainted `dedicated=airflow:NoSchedule`) + Helm via
 helmfile. Gitea (sqlite) holds repos `ops/gitops` and `ops/dags`; ArgoCD watches `ops/gitops`;
 kube-prometheus-stack; Fluent Bit -> OpenSearch (+ Dashboards); Airflow 2.10.x later (chart 1.16.0).
 ops-copilot: Python 3.12 (image; local uv uses 3.13), FastAPI, httpx, pydantic v2, PyYAML,
-jsonpath-ng, kubernetes client, SQLite (stdlib, WAL), asyncio queue (no Celery/Redis/Kafka).
-Notifications and incidents are files under `local/out/` (mounted in the pod at `/ops-out`).
+jsonpath-ng, kubernetes client, psycopg 3 + psycopg-pool, Postgres 16.16. Intake still uses an asyncio
+queue; checks/playbooks run as Postgres jobs (no Celery/Redis/Kafka). Postgres owns incidents and
+notifications; file mirrors are under `local/out/` (pod `/ops-out`). SQLite is no longer used by the app.
 LLM (M5): Claude API, model `claude-sonnet-5-5` at `medium` effort (user decision 2026-11-02; the
 original plan said `claude-opus-5-5`), fake mode for tests.
 
@@ -61,10 +62,10 @@ Decisions made 2026-12-01 (user), detailed in `docs/ARCHITECTURE-V2.md` section 
 | M3 deploy verification on metrics | done: S1, S2, S3, S8 pass |
 | M4 logs | done: S4 passes, S1-S3 re-pass with logs in the loop |
 | M5 triage + AI investigator | done: S5 passes in fake and anthropic mode, S2 AI note verified, S1-S4 pass |
-| M6 Airflow + DAG watch | code + unit tests done (123 pass); Airflow installed and detection verified live; S6 and FAULT_report_03 checks NOT run; Colima stopped by user (see section 10) |
-| v2 re-architecture (PLAN-V2 P0 to P6) | planned, not started |
+| M6 Airflow + DAG watch | paused; detectors previously verified live, S6 and FAULT_report_03 acceptance still open for P6; Airflow at 0 |
+| v2 re-architecture (PLAN-V2 P0 to P6) | P0 and P1 complete; P2 not authorized |
 
-Quality: 123 unit tests, `ruff` clean (`make ops-test`, verified 2026-12-01).
+Quality: 140 tests, `ruff` clean (`make ops-test`, verified 2026-12-01).
 
 ## 3. Resume the environment (after a reboot or a fresh terminal)
 ```
@@ -74,104 +75,175 @@ kubectl --context kind-ops-lab get nodes   # kind node containers restart with t
 make ui                 # port-forwards (see below); rerun `make ui-stop ui` after any ops-copilot redeploy
 ```
 First-time image pulls are slow (OpenSearch image about 10 min). Pods can sit in Init/0/1 for a while.
-Before any scenario: `kubectl --context kind-ops-lab get pods -A` all Running, k6 pod Running, and
-`curl localhost:8080/readyz` shows prometheus, alertmanager, opensearch, kubernetes `ok`.
+For P0/P1, run `bash local/scripts/prepare_v2.sh` to keep only scenario-required servers active.
+Before any scenario: phase-required pods Ready, k6 Running, `kubectl --context kind-ops-lab top nodes`
+shows resource headroom, and `curl localhost:8080/readyz` shows prometheus, alertmanager, opensearch,
+kubernetes, gitea and database `ok`. The intentionally stopped Airflow connector reports failure (HTTP 503
+overall); it is not required for S1-S5. Keep Airflow and unused UIs stopped until their phase needs them.
 
 Port-forwards from `make ui`: ops-copilot 8080, Dashboards 5601, OpenSearch 9200, ArgoCD 8081, Grafana
-3000, Gitea 3001, Prometheus 9090, Alertmanager 9093. `.env` (gitignored) holds
-`GITEA_ADMIN_PASSWORD` (local only), `ANTHROPIC_API_KEY` (EMPTY: ask the user to fill it before the
-real-model M5 checks), `AIRFLOW_USER/PASSWORD`.
+3000, Gitea 3001, Prometheus 9090, Alertmanager 9093. For stopped services, the corresponding UI
+port-forward is unavailable; `make ui` does not start workloads. `.env` (gitignored) holds
+`GITEA_ADMIN_PASSWORD` (local only), `ANTHROPIC_*`, `AIRFLOW_USER/PASSWORD`, `OPS_POSTGRES_PASSWORD`.
+Never inspect their values. `make test-db-up` starts the separate Docker test DB before unit tests.
 
 ## 4. Make targets
 `prereqs colima-up cluster-up platform-up[PROFILE=core|full] seed ui ui-stop down nuke all`
 `adserver-image seed-gitops k6 deploy-pilot[V=,FAULT=] promote reset load[RATE=]`
 `ops-test ops-image ops-config ops-secrets ops-up ops-reload lint-config logs-setup scenario[S=]`
+`db-up test-db-up test-db-check`
 - `make deploy-pilot V=v2 FAULT=latency|errors|nobid|newlog|crash|none` pushes to Gitea; ArgoCD takes
   30 to 90 s to pick it up.
 - `make ops-reload` rebuilds the image (`DOCKER_BUILDKIT=0`), `kind load`s it, re-applies the flattened
-  ConfigMap and restarts the pod. It kills the :8080 port-forward and any running verify run.
+  ConfigMap and restarts the pod. It kills the :8080 port-forward; Postgres runs/jobs survive.
+- `make db-up` applies lab Postgres and waits Ready; `make ops-up` includes it and schema initialization.
+- `make test-db-up` starts/reuses the loopback-only Docker test DB. `make ops-test` first runs
+  `test-db-check` and prints a helpful prerequisite message when unavailable.
 - `make scenario S=S2` or `python3 local/scenarios/run.py S1 S2 ...`; report in `local/out/scenario-report.md`.
 - `make lint-config` runs every resolved signal query against Prometheus (also runs at pod startup).
 
-## 5. How it works today (code map, `ops-copilot/src/ops_copilot/`)
-Flow: `POST /hooks/{source}` (`main.py`) -> source adapter `parse()` -> `Event` -> `store.save_event` ->
-`EventQueue` (4 workers) -> `Router.handle` (`router.py`).
-- **Sources** (`adapters/sources/`): `argocd` (version from the Deployment's `version` label via the
-  kubernetes connector, falls back to image tag; ignores track `base`), `alertmanager`, `cdevents`,
-  `generic` (JSONPath-driven, 422 naming missing fields). Registered in `registry.py`; configured in
-  `config/adapters.yaml`.
-- **Sinks** (`adapters/sinks/`): `file_incidents` (INC-0001 folders under `incidents/`; also
-  `record_change` -> `changes/changes.jsonl`; extra methods `find_open`, `list_incidents`),
-  `file_notifier` (`notifications/YYYY-MM-DD.md` + `.jsonl`).
-- **Connectors** (`connectors/`): prometheus (`query`, `query_range`), alertmanager (`active_alerts`),
-  kubernetes (sync: `list_pods/events/nodes/deployments/list_pods_on_node`), airflow (`task_instances(state,
-  **filters)` over `POST /api/v1/dags/~/dagRuns/~/taskInstances/list`, basic auth from `AIRFLOW_USER/PASSWORD`;
-  the `airflow_tasks` investigator tool uses it), opensearch (`error_docs`, redacts `msg`).
-  `gitea` (`commit_diff(sha)` via `/ops/gitops/commit/<sha>.diff`, unauthenticated; the API form
-  `/api/v1/repos/ops/gitops/git/commits/<sha>.diff` also works). `opensearch` gained `search_docs(match, since, text, level)`.
-- **Config** (`config.py`): `adapters.yaml`, `signals/`, `archetypes/`, `services/`, `local.yaml`
-  merged last when `OPS_LOCAL=1`. Resolved per service into `ResolvedService` (rendered PromQL, merged
-  verify settings). A ConfigMap cannot hold paths, so `make ops-config` flattens `/` to `__` and the
-  loader maps it back.
-- **Checks** (`checks/`, registry in `checks/__init__.py`, all through `run_check` with a 20 s timeout):
-  `pilot_vs_master`, `pod_health`, `new_error_logs`, `error_templates`, `recent_changes` (always pass,
-  `kind="change"` evidence, `data.deploys[]` with `evidence_id`), `firing_alerts`, `k8s_snapshot`
-  (warn on abnormal pods or Warning events of the last 30 min). Context object is `RunContext`
-  (`checks/base.py`; now also carries `store`, `ignore_alerts`, and a `namespace` property).
-- **Playbooks**: `playbooks/deploy_verify.py` (`DeployVerify`, background asyncio task per pilot deploy:
-  warmup, then rounds every interval; 2 consecutive `fail` rounds end early; verdict file under
-  `deploys/<service>/<run_id>.md`; on `fail` opens `DeployVerificationFailed` incident; always
-  notifies). A `master` deploy or a newer pilot deploy supersedes the open run. Runs left `running`
-  by a previous process are set to `error` at startup. On `fail`, after the verdict file, incident and
-  notification are written, `_ai_note` builds an `InvestigationContext` (last round's results, evidence
-  of all rounds, the deploy's gitops diff from Gitea as a `diff` evidence) and posts the investigator's
-  report as a SECOND note on the incident (plus its own notification). It never changes the verdict
-  and swallows its own errors. `playbooks/triage_alert.py` (`TriageAlert.handle`): dedup by fingerprint,
-  resolve, open incident, run `recent_changes firing_alerts k8s_snapshot error_templates` (and
-  `pilot_vs_master` only when the service has pilot pods) in parallel, post the deterministic
-  "Context" note + notify, then the investigator (if enabled and under the daily cap) and a second
-  note + notify. One `runs` row per triage (`playbook=triage_alert`, status `done`, `data.ai`).
-  `Router._alert` is gone; the router only skips `ignore_alerts` and calls `ctx.triage`.
-  `playbooks/watch_dags.py` (`WatchDags.on_tick`, called by the router on every `TickEvent`): runs the
-  detectors in `checks/dag_checks.py` (`stuck`, `slow`, `failed`; plain functions over the airflow
-  connector, not registered in `CHECKS`), groups anomalies by (detector, pool, queue) in `build_alerts`
-  (3+ task instances over 2+ DAGs = one `DagCapacityOrSharedFailure` critical alert, else one
-  `DagTaskStuck/Slow/Failed` warning per DAG; all carry label `namespace=airflow`), puts the AlertEvents
-  on the same queue as external alerts, dedups per fingerprint for `dedup_min` (60) using the SQLite
-  table `dag_alerts`, and emits a `resolved` AlertEvent for stuck/slow alerts whose condition is gone
-  (failed alerts are events, never auto-resolved). Thresholds: `dag_watch` block in `adapters.yaml`
-  (`stuck_min 10`, `slow_min 10`, `slow_factor 3`, ...), `local.yaml` overrides to 3 and 2 min.
-- **Store** (`store.py`): SQLite tables `events`, `runs`, `feedback`, `llm_usage` (daily cap:
-  `record_llm_run`, `llm_runs_today`). `recent_deploys(hours)` exists.
-- **API**: `/healthz /readyz /hooks/{source} /api/events /api/runs /api/runs/{id} /api/incidents
-  /api/feedback /api/dev/tick` (dev tick only when `OPS_DEV=1`).
-- **Investigator** (`investigator/`): `llm.py` (`InvestigationContext`, `Budget`, `LLMClient`,
-  `InvestigationError`), `fake_llm.py`, `anthropic_llm.py` (manual tool loop, 12 tool calls / 8 turns /
-  180 s, trace to `/ops-out/llm-traces/<run_id>.jsonl`, redacted), `tools.py` (7 read-only strict
-  tools; every result carries an `evidence_id` registered in the run's registry and is redacted),
-  `prompts.py`, `render.py` (drops unknown evidence ids and unsupported hypotheses), `run.py`
-  (`run_investigation`: daily cap, never raises). `AppContext.llm` is built from `OPS_LLM_MODE`
-  (`anthropic|fake|off`, default fake), `OPS_LLM_MODEL`, `OPS_LLM_EFFORT`, `OPS_LLM_MAX_RUNS_PER_DAY`.
-  `Hypothesis`/`InvestigationReport` are in `models.py`; `anthropic>=2.3.0` is a dependency.
-- Dummy workload: `local/dummy-adserver/app.py` (FAULT env: none, latency, errors, nobid, newlog,
-  crash). GitOps seed in `local/gitops-seed/` (master 4 replicas + pilot 1 = about 20% pilot traffic).
-  k6 runs 200 rps with `noConnectionReuse: true` (required for the traffic split).
+## 5. How it works today (P1, `ops-copilot/src/ops_copilot/`)
 
-Local verify settings (`config/local.yaml`): window 2m, warmup 120 s, interval 60 s, 10 rounds,
-fail after 2 consecutive failing rounds. Production-like defaults are in the archetype (300/120/15).
+One FastAPI pod still owns webhook intake and the read API. Sources, configuration, checks and
+read-only connectors retain their v1 behavior; long-running work and state now live in Postgres.
+
+- **Intake**: `main.py` parses `POST /hooks/{source}`, saves each Event through async `db/store.py`,
+  and puts it on `EventQueue` (4 intake workers). `router.py` preserves per-service/fingerprint
+  intake order, records deploy changes, and enqueues playbook work. Kafka/capture split is P3.
+- **Database**: `db/pool.py` owns the async psycopg pool; `db/migrate.py` applies numbered SQL once
+  from an initContainer. SQL only initializes the empty POC schema; no SQLite data is imported.
+  Tables: events, changes, runs, verify_rounds, jobs, incidents, incident_notes, notifications,
+  feedback, llm_usage and dag_alerts. Profiles/capture tables arrive in P2/P3.
+  `db/store.py` keeps the previous repository method meanings with async calls; recent_deploys reads
+  changes. Internal event/run sequences preserve insertion-order API results.
+- **Jobs**: `db/jobs.py` claims due work with FOR UPDATE SKIP LOCKED; `worker/runner.py` runs up to 4
+  handlers, leases 180 s and renews every 30 s. Expired leases are reclaimable. Result transactions
+  check owner, attempt, lease and superseded status before writing. Default max attempts 3, retry
+  delays 30/120/300 s as the attempt limit permits. Recurring jobs reuse their unique row. Triage
+  claims preserve fingerprint event order, including backoff. `worker/app.py` hosts this inside
+  the monolith; there is no separate worker Deployment yet.
+- **Deploy verification**: `playbooks/deploy_verify.py` creates pending runs and schedules the first
+  verify_round at deploy time + warmup. Each round stores results in verify_rounds and data.rounds,
+  persists evidence_seq, and atomically schedules the next round or verify_publish. Resolved service
+  settings are snapshotted. New deploys supersede pending/running runs and cancel queued work in a
+  transaction. Verdict logic and markdown helpers are unchanged. verify_publish writes the verdict
+  file, DB incident/note on fail and notification, mirrors output, then finishes the run. ai_note is
+  separate durable work. There are no background per-deploy sleep loops or fail_stale_runs.
+- **Triage**: `playbooks/triage_alert.py` queues a triage job. Fingerprint dedup/resolve/open happen
+  under a transaction. Context checks remain parallel; the deterministic note and notification
+  are delivered before the AI job is enqueued. `worker/jobs.py` renders the second note for both
+  triage and failed deploys, reusing the investigator. Evidence counters resume from the run row.
+  LLM allowance is reserved under the live lease, with one reservation per run; interrupted AI work
+  may be skipped rather than called twice. Checks alone determine verdicts.
+- **DAG watch**: WatchDags runs as the recurring dag_watch_tick job; its last successful tick is in
+  the job payload. Existing stuck/slow/failed detectors and grouping rules remain. Alert state,
+  events and triage work commit together before the P1 in-process queue handoff; event-id unique
+  keys prevent duplicate work. /api/dev/tick wakes the recurring row. scheduler.py is removed.
+  Airflow stays stopped for P1; live M6 acceptance remains P6 work.
+- **Incidents/output**: `db/incidents.py` and `db/notifications.py` are authoritative. File sinks
+  only mirror DB records with the same incident.md/incident.json, changes.jsonl and daily notification
+  formats. Advisory locks serialize snapshot reads and full renders across workers. Notification
+  delivered_at/delivery_error is recorded; failed delivery retries the job. Old SQLite PVC is
+  retained without a mount. File outputs and traces remain under local/out (pod /ops-out).
+- **Config/checks/connectors**: config.py still merges signals -> archetypes -> config/services ->
+  local.yaml. ResolvedService and all signal thresholds remain unchanged. Checks run through
+  run_check with a 20 s timeout. Connectors remain read-only: prometheus, alertmanager, kubernetes,
+  opensearch, gitea and airflow. Source adapters remain argocd, alertmanager, cdevents and generic.
+- **API**: /healthz /readyz /hooks/{source} /api/events /api/runs /api/runs/{id} /api/incidents
+  /api/feedback /api/dev/tick. Required readiness includes database; Airflow failure is intentional
+  during P1. Run and incident fields consumed by the scenario runner are preserved.
+- **Investigator**: LLMClient, FakeLLM, AnthropicLLM, tools and evidence-filtering render remain;
+  OPS_LLM_MODE=fake. No real-model calls in P0/P1. ToolBox shares RunContext's evidence counter.
+- **Workload**: dummy-adserver retains master 4 + pilot 1, k6 200 rps with noConnectionReuse.
+  Local verification stays window 2m, warmup 120 s, interval 60 s, 10 rounds, failure threshold 2.
 
 ## 6. Deviations from the plan (and why)
+- P1 POC clarification (user): no v1 data is migrated. Postgres starts empty; numbered SQL initializes
+  its schema only. SQLite PVC/data remains untouched, and four v1 files produced after P0 (including
+  the old changes timeline) were preserved in `archive-v1/p1-cutover/` with verified hashes.
+- P1 implementation details for restart safety: notification delivery errors are committed then
+  propagated for job retry; file mirrors render from DB under advisory locks. DAG ticks atomically
+  persist triage work before their P1 in-process queue handoff, deduped by event id. AI allowance is
+  reserved under the live job lease and a budget lock, once per run; an interrupted AI attempt can
+  be skipped rather than invoked twice. AI never changes the deterministic verdict.
+- P1 preserves SQLite's event/run insertion ordering using internal sequence columns (not API fields).
+  Alert intake is ordered per fingerprint, and later triage jobs wait for earlier events, including
+  retries. This fixes a reproduced race where a resolved alert was followed by an older duplicate
+  firing job, producing an unwanted second incident. Concurrent incident ids may have sequence gaps.
+- First P1 S1 attempt (`2b44a3392698`) ended fail after six pass rounds and two p99 breaches:
+  pilot 0.05913/0.06091 s vs master 0.04838/0.04692 s (+22%/+30%). Other checks passed; node CPU
+  3%/11%/1%. Deploy check source is byte-identical to checkpoint 7d8d2e5. Evidence retained in
+  `local/out/p1-s1-attempt1.json` and p1-scenarios.log. Rerun S1 unchanged after the batch;
+  do not change thresholds to manufacture a passing baseline. P0 also had a noisy first S1 attempt.
+- A delegated P1 test edit accidentally removed 12 triage tests. Automatic review blocked restoration
+  because uncommitted work might be overwritten. User explicitly approved restoration; root restored
+  all 13 original test names and ported their bodies. No test coverage remains missing from that error.
 - 2026-12-01 pre-P0 checkpoint: user authorized committing the existing work after build verification.
   No source fixes were needed: Ruff and all 123 tests pass; `uv build` produces both sdist and wheel.
   The sandbox requires `UV_CACHE_DIR=/private/tmp/ops-lab-uv-cache`; package build needed network
   access to fetch the declared hatchling dependency. These are environment constraints, not code defects.
   P6 follow-up remains the unverified live M6 acceptance checks and capacity issues in section 10;
-  package/unit checks do not establish S6 correctness. Container build is not yet verified (Colima stopped).
+  package/unit checks do not establish S6 correctness. Checkpoint verification covered package build,
+  not the container image; P1 must build and verify its new image.
 - The referenced CLAUDE.md section 5 "Web search session" is absent. User explicitly authorized
   internet web search on 2026-12-01; use official API documentation and retain required URL citations.
+- P0 required Metrics API was absent. User authorized adding Metrics Server; installed v0.9.1
+  via `bash local/scripts/metrics_server_up.sh`, with the documented test-only
+  `--kubelet-insecure-tls` flag for kind. Upstream compatibility: Kubernetes 1.34+ (lab is 1.37.0).
+  Source: https://github.com/kubernetes-sigs/metrics-server/tree/v0.9.1 . Rollout completed and
+  APIService Available; the immediate `top nodes` needed a warmup before succeeding.
+- P0 safety stop after restoring workloads: with Airflow scheduler/webserver/statsd at 0, the
+  6 CPU / 10 GB VM reported `load average: 70.23, 42.67, 17.80` at VM uptime 5 min.
+  ArgoCD repo-server/server and kube-state-metrics restarted; Warning events show widespread
+  liveness/readiness timeouts (also operator, exporters, Grafana and Metrics Server).
+  Node pressure flags were False, but that did not establish CPU capacity. Scenarios were held
+  until the user approved the reduced server set and the 8-CPU VM described below.
+  Subsequent `kubectl --context kind-ops-lab top nodes --request-timeout=15s` succeeded:
+  ```text
+  NAME                    CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)
+  ops-lab-control-plane   1188m        19%      1675Mi          16%
+  ops-lab-worker          3730m        62%      3317Mi          33%
+  ops-lab-worker2         488m         8%       403Mi           4%
+  ```
+  These are kind node-container measurements sharing the same VM, not three independent machines.
+- User instruction 2026-12-01: run only the servers needed by each phase, overriding P0's instruction
+  to restore Grafana and OpenSearch Dashboards. `prepare_v2.sh` now also keeps those UIs,
+  ArgoCD server/Dex/ApplicationSet controller, and Airflow Postgres at 0. Keep ArgoCD application
+  controller, repo-server, Redis and notifications for GitOps; Gitea, k6, dummy-adserver,
+  Prometheus/Alertmanager, kube-state-metrics, OpenSearch/Fluent Bit and ops-copilot for S1-S5.
+  Metrics Server and cluster system services stay running. No application behavior changed.
+  After this task: Ruff clean and 123 tests passed in 6.49 s.
+  `/readyz` now reports all five scenario connectors healthy (prometheus, alertmanager, opensearch,
+  kubernetes, gitea); Airflow is expected to report connection failure while stopped. `/healthz` is OK.
+  Before the resize, still overloaded after trimming: VM uptime 9 min, load `49.40, 46.85, 25.52`, vmstat sampled
+  95-99% CPU busy and 59-105 runnable processes. ArgoCD repo-server reached 5 restarts.
+  Scenarios stayed paused under the user's overload safety rule until the approved resize.
+- User approved increasing Colima to 8 CPU, keeping 10 GB RAM (2026-12-01). Restarted only profile
+  `ops-lab`; Makefile `COLIMA_CPU` default is now 8 so later resumes preserve the approved size.
+  Reduced server set remains in effect. Ruff clean, 123 tests passed in 2.53 s after this task.
+  After warmup, `/readyz` shows prometheus/alertmanager/opensearch/kubernetes/gitea healthy;
+  Airflow is intentionally unavailable. VM vmstat samples: 85-86% CPU idle, no swap, 0 runnable.
+  P0 resource baseline (2026-12-01, before S1-S5, 8 CPU / 10 GB):
+  ```text
+  NAME                    CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)
+  ops-lab-control-plane   451m         5%       1660Mi          16%
+  ops-lab-worker          950m         11%      3228Mi          32%
+  ops-lab-worker2         95m          1%       379Mi           3%
+  ```
+- P0 first S1 attempt (`3b4917293dfd`) ended `warn`: nine pass rounds and one isolated p99 breach
+  (pilot 0.057975 s vs master 0.048598 s, +19%). This is a failed acceptance attempt, retained in
+  `local/out/p0-s1-attempt1.json` and the batch log. S1 was rerun after the batch without changing
+  code or thresholds; both attempts retained. S2 passed (`5ed4dee7b40f`, fail on p99_latency);
+  S3 passed (`e966393bb9da`, fail on bid_rate); S4 passed (`7981b8d3bc57`, metrics pass both rounds,
+  new_error_logs fail both rounds); S5 passed (`INC-0076`, recent_changes_lists_v2=True,
+  ai_cites_deploy=True). Original batch report: `local/out/p0-scenarios-attempt1-report.md`.
+  S1 rerun passed (`b01a10b90ac5`, ten pass rounds), log `local/out/p0-s1-retry.log`, report
+  `local/out/p0-s1-retry-report.md`. The combined `scenario-report.md` and byte-identical
+  `baseline-v1-report.md` explicitly record that provenance. P6 should review the intermittent
+  clean-deploy latency noise before considering threshold changes.
 - Airflow chart pinned to 1.16.0 (Airflow 2.10.5); newer charts ship Airflow 3.x.
 - Helm is v4.3.0; `helm-diff` installed with `--verify=false`.
-- Colima uses a dedicated profile `ops-lab` at 6 CPU / 10 GB (Mac has 16 GB); the user's `default`
+- Colima uses a dedicated profile `ops-lab` at 8 CPU / 10 GB (Mac has 16 GB); the user's `default`
   VM was stopped (restart with `colima start` if wanted).
 - `buildx` exits 255 silently in the agent shell; Makefile builds with `DOCKER_BUILDKIT=0`.
 - ArgoCD Applications got a retry policy (first-sync namespace-creation race).
@@ -226,7 +298,7 @@ fail after 2 consecutive failing rounds. Production-like defaults are in the arc
   `ignore_alerts` rule is covered by a unit test only.
 - Local uv runs Python 3.13, the image 3.12: keep code compatible with both.
 
-## 8. Next step: M6 (Airflow + DAG watch), spec in `docs/PLAN-REMAINING.md`
+## 8. M5 verification history and investigator artifacts
 M5 verification (2026-11-02): fake mode S1-S5 pass (S1 on re-run, one noisy round the first time).
 Real model through the gateway (`claude-sonnet-5-5`, medium): S5 PASS (triage note lists the v2 pilot deploy,
 AI note cites it); S2 PASS, its AI note names the pilot p99 (0.144 s vs master 0.048 s) and cites existing
@@ -238,11 +310,8 @@ the `## AI investigation` section of `incidents/INC-xxxx/incident.md` (also in `
 titled `AI note · ...`); the raw per-turn API responses are `llm-traces/<run_id>.jsonl` (redacted, only in
 `anthropic` mode); run ids via `/api/runs?playbook=triage_alert|deploy_verify` (`data.ai.hypotheses`).
 
-Using the real model again: put `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` in `.env` (the agent must
-never read `.env`; checking key NAMES is fine, values are not), `make ops-secrets`, set `OPS_LLM_MODE=anthropic`
-in `local/manifests/ops-copilot/deployment.yaml`, `kubectl --context kind-ops-lab apply -f local/manifests/ops-copilot/`,
-`make ui-stop ui`. The Deployment is currently back on `fake` (no spend). User asked to keep inference
-small: do not run more real-model scenarios than needed.
+The Deployment stays on `OPS_LLM_MODE=fake`. P5 specifies the only real-model scenario in PLAN-V2;
+it still requires user confirmation. Do not repeat the historical M5 real-model workflow during P0/P1.
 
 ## 9. Milestone history (checklists)
 - M0 [x] skeleton, Colima + kind + taint, helmfile (7 releases, tiers, pinned), `make seed`.
@@ -269,15 +338,8 @@ requested vs allocatable of `pool=airflow-workers` nodes for `Dag*` alerts and c
 Verified live: connector + `/readyz`, detectors, one `DagCapacityOrSharedFailure` per (pool, queue) during the first-unpause burst,
 auto-resolve of stuck alerts.
 
-Resume checklist:
-1. `make colima-up`, wait for pods, `make ui`. Airflow state is on the postgres PVC (survives).
-2. The last `make airflow-up` (adds `scheduler.parsing_processes 1`, `min_file_process_interval 60`, `webserver.workers 2`,
-   helmfile `timeout: 900`) was killed mid-way; rerun it. If the post-upgrade migrations hook times out,
-   the resources are still applied; check `kubectl -n airflow get pods`.
-3. `make ops-reload` (picks up the k8s_snapshot pod cap), then `make airflow-setup` if `ml_pool` is missing,
-   `make seed-dags` if the DAG repo changed.
-4. `make scenario S=S6`, then `make dag-fault DAG=report_03 FAULT=fail` and expect ONE `DagTaskFailed` incident
-   (then `FAULT=none`), then S1-S5 regression (`ops-test` is green).
+Remaining M6 acceptance checks move to P6: S6 and the `report_03` fail check. Airflow state is
+preserved on its PVC; keep its servers stopped during P0/P1. Current resume instructions are in section 11.
 
 Deviations / findings (M6):
 - Postgres image `bitnami/postgresql:16.1.0-debian-11-r15` is gone from Docker Hub: values set `postgresql.image.repository: bitnamilegacy/postgresql`.
@@ -292,7 +354,7 @@ Deviations / findings (M6):
 - Per-DAG alerts are suppressed while a capacity alert covers the same detector/pool/queue; an alert resolves when its condition
   (not its alert shape) disappears.
 
-### 10.1 Resume attempt (2026-11-03) and current lab state
+### 10.1 Historical resume attempt (2026-11-03)
 
 Done: Colima up, `make airflow-up` OK (stuck helm rev 6 `pending-upgrade` fixed by deleting secret `sh.helm.release.v1.airflow.v6`; webserver `startupProbe` failureThreshold 30 added), `make ops-reload` OK.
 
@@ -301,30 +363,111 @@ Findings:
 - `local/scenarios/run.py` `get()` timeout 15 -> 60 s (API sometimes answers in 3 s+ under load).
 - The Colima VM (6 CPU / 10 GB) is saturated by Airflow (load avg 100-200, kube API timeouts, probes killing pods). Stopping the scheduler dropped load 119 -> 46 within 90 s. Not a code problem: lab capacity.
 
-Mitigations applied live (NOT yet reverted; undo before M7 / S1-S5 regression):
+Mitigations applied during that attempt (current server list is in section 6):
 - `k6` scaled to 0 (`make load` or `kubectl -n load scale deploy/k6 --replicas=1` to restore).
 - ArgoCD (all deployments + application-controller sts), Grafana, OpenSearch Dashboards scaled to 0 (restore with replicas 1 each).
 - DAGs `report_10`..`report_29` paused in Airflow (35 -> 15 active DAGs).
 - `airflow-scheduler` scaled to 0 (restore: replicas 1). `hog` replicas 0.
 
-Still open: S6 pass run, `report_03` FAULT=fail check, S1-S5 regression, M6 done criteria.
+Still open for P6: S6 pass run and `report_03` FAULT=fail check. S1-S5 passed in P0 on the reduced stack.
 
 ### 10.2 Trim + stop (2026-11-03, Colima stopped again at the user's request: work hours)
 
 - User chose "Trim Airflow": `dag_factory.py` now makes `report_00..07` + `train_00..01` (deviation from spec 30 + 5), reseeded to Gitea. Scheduler scaled back to 1.
 - Even at 10 DAGs the VM load stayed ~45-55 (sys CPU ~40%, run queue 80+, 10 task pods at once): the trim alone did not fix it. Likely next levers: lower `core.parallelism` to 3, `OPS` S6 on a bigger VM (Colima 8 CPU / 12 GB) or fewer lab components running during M6.
-- Colima profile `ops-lab` stopped. Cluster state when stopped: k6, ArgoCD, Grafana, OpenSearch Dashboards at 0 replicas, `report_10..29` paused (DAG files now gone from the repo), hog 0. Restore these after M6 (see 10.1).
-- On resume: `make colima-up`, `make ui`, check scheduler/webserver Ready, then S6 + `report_03` fail check.
+- At that stop, k6, ArgoCD, Grafana, OpenSearch Dashboards and hog were at 0 replicas; `report_10..29`
+  were paused (DAG files removed from the repo). P0 replaced this server state; see sections 6 and 11.
 
-## 11. P0 preparation (2026-12-01)
+## 11. P0 complete (2026-12-01) and resume
 
 This checklist supersedes the M6 resume instructions above: Airflow stays scaled to 0 until P4.
 
-- [ ] Preserve M6 and v2 design in a checkpoint commit (user authorized).
+- [x] Preserve M6 and v2 design in checkpoint commit `7d8d2e5` (user authorized); tree was clean.
   Pre-commit verification: Ruff clean; 123 tests passed in 7.10 s; sdist and wheel built successfully.
-- [ ] Resume Colima, scale Airflow components to 0, restore k6, ArgoCD, Grafana and OpenSearch Dashboards.
-- [ ] Verify readiness and fake LLM mode; run S1-S5 and save `local/out/baseline-v1-report.md`.
-- [ ] Move incidents, notifications and deploys to `local/out/archive-v1/` without deleting data.
-- [ ] Record node resource baseline, present acceptance evidence, update docs and phase status.
+- [x] Resume Colima and run only phase-required servers, keeping Airflow and unused UIs off (user instruction).
+  See section 6 for the running server list. Executed
+  `bash local/scripts/prepare_v2.sh`; all Airflow servers and its Postgres are at 0, unused UIs off.
+  Airflow uses KubernetesExecutor (no persistent worker Deployment); old completed/Unknown task pods
+  are retained. Required scenario connectors and GitOps servers healthy after the approved VM resize.
+- [x] Verify readiness and fake LLM mode; run S1-S5 and save `local/out/baseline-v1-report.md`.
+  All five PASS; S1 rerun provenance in section 6 and the report. Logs: `p0-scenarios.log`,
+  `p0-s1-retry.log`. After this task: Ruff clean, 123 tests passed in 3.88 s.
+- [x] Move incidents, notifications and deploys to `local/out/archive-v1/` without deleting data.
+  154 incident files + 8 notification files + 33 deploy files = 195 files; every SHA-256 verified.
+  Manifest: `local/out/p0-archive-manifest.json`. After this task: Ruff clean, 123 tests passed in 3.76 s.
+- [x] Record node resource baseline, present acceptance evidence, update docs and phase status.
+  Baseline in section 6. Post-scenario snapshot: control-plane 262m / 1631Mi, worker 923m / 3652Mi,
+  worker2 112m / 382Mi. No new env vars or Make targets in P0; `COLIMA_CPU` default changed to 8.
+  New local scripts: `prepare_v2.sh`, `metrics_server_up.sh`; commands documented in CLAUDE.md.
 
-P1 has not started. Its implementation plan requires user approval after P0 passes. P2 is out of scope.
+P1 plan approved after P0 passed. P2 is out of scope.
+P0 code/docs changes are uncommitted; checkpoint commit is `7d8d2e5`. Current P1 activity is in section 12.
+For a fresh shell: `make colima-up` (8 CPU / 10 GB), `bash local/scripts/prepare_v2.sh`, `make ui`;
+check required readiness and node resources. Port-forwards from this session are bounded and may
+expire; restart them when needed. Preserve `baseline-v1-report.md` and `archive-v1/` through P1.
+Keep OPS_LLM_MODE=fake and P2 untouched. P1 task status follows.
+
+## 12. P1 Postgres and durable jobs (complete, 2026-12-01)
+
+Approved forward path: build/test Postgres and jobs while v1 stays deployed, then cut over the one
+pod and run regression/restart acceptance. Rollback: existing v1 code in checkpoint `7d8d2e5`,
+SQLite PVC/data retained, and P0 output archive preserved. No SQLite data migration.
+
+- [x] 1. Lab Postgres manifest, db-up, secret/database URL setup; check resources after workload addition.
+  Postgres Ready, 0 restarts. Node CPU 12% / 16% / 10%, memory 15% / 37% / 3% after addition.
+  Ruff clean and 123 tests passed in 3.43 s. User authorized generating a lab password locally;
+  appended a random value to gitignored .env without displaying it (overrides plan's user-fill step).
+- [x] 2. Docker test DB, dependencies, per-test schema fixtures, ops-test prerequisite check.
+  Test DB is loopback-only :55432; schema per DB test, migrations applied and schema removed on teardown.
+  make ops-test checks DB availability first and explains make test-db-up when unavailable.
+  Foundation gate: Ruff clean, 125 tests passed in 10.71 s.
+- [x] 3. Numbered migrations and idempotent migrate entrypoint/initContainer.
+  Schema included in wheel; deployed initContainer exited 0. Postgres began with 0 events/runs/incidents.
+- [x] 4. Postgres repositories and caller ports; remove SQLite source after cutover.
+  Async APIs throughout; store.py removed, old PVC retained (Bound, 1Gi).
+- [x] 5. Incident/notification DB source of truth, file mirrors, delivery recording.
+  Concurrency, rollback, idempotent mirrors and delivery-error retry tests pass.
+- [x] 6. Durable runner: claims, leases, renewal, retries/backoff, stale-write guards, unique keys.
+  Real Postgres tests cover two runners, expiry, renewal, cancellation, supersede and ordered triage.
+- [x] 7. Deploy jobs; preserve round_status, breached_signals, _verdict, _markdown unchanged.
+  Exact source comparison confirms all four unchanged. Fake-job tests cover pass/fail/warn and unique evidence.
+- [x] 8. Triage/AI and recurring DAG watch jobs; remove scheduler.
+  scheduler.py removed; recurring unique job persists last tick; crash-delivery tests pass.
+- [x] 9. Settings and 1-replica deployment/lifecycle integration; retain old SQLite PVC/data.
+  One pod, RollingUpdate, fake mode, no SQLite mount; Postgres PVC 2Gi. Readiness includes database.
+  Source gate: Ruff clean, 140 tests passed in 18.13 s. Ordering fix reloaded successfully; pod Ready,
+  0 restarts, init exit 0. Pre-acceptance node CPU 3% / 10% / 1%, memory 14% / 36% / 3%.
+- [x] 10. New unit tests, S1-S5 baseline comparison, S9 restart recovery, docs and evidence.
+  Acceptance output and all Done when checks: `local/out/p1-acceptance.md`.
+  S9 PASS: run a2d145917d22, rounds [1,2], errors=0; old pod 24v7p replaced by 9ltsq.
+  Round evidence ev1/ev2 unique; evidence_seq=3. Raw run: `local/out/p1-s9-run.json`.
+  Both app and Postgres Ready/0 restarts; schema init exit 0. Final top nodes:
+  control-plane 229m/1509Mi (2%/15%), worker 677m/3781Mi (8%/38%), worker2 78m/347Mi (0%/3%).
+  All phase-required readiness checks ok; Airflow intentionally off (overall readyz 503 expected).
+
+P1 new lab/test Postgres image pinned to `postgres:16.16` (official supported tag), see
+https://hub.docker.com/_/postgres . User authorized a generated password; agent never reads or displays
+its value. Lab DB Ready. Async psycopg driver 3.3.9, psycopg-pool 3.3.3 installed.
+S1-S5 acceptance PASS and matches immutable P0 baseline: S1 pass (10/10 rounds), S2 fail/p99,
+S3 fail/bid_rate, S4 fail/logs with metrics pass, S5 both notes cite the deploy. Combined evidence:
+`local/out/p1-scenarios-report.md`. S1 uses the unchanged rerun; its first failure is retained in
+`p1-scenarios-attempt1-report.md`, `p1-scenarios.log`, `p1-s1-attempt1.json`; rerun evidence in
+`p1-s1-retry-report.md` and `p1-s1-retry.log`. S3 also flagged p99, while its required bid_rate breach
+and fail verdict match P0. Final gate: Ruff clean, 140 tests passed in 15.36 s; all 199 archived files
+passed SHA-256 checks, and the four deploy helpers plus three deploy checks match checkpoint source exactly.
+S9 recovery acceptance PASS; log `local/out/p1-s9.log`, report `p1-s9-report.md`.
+No scenario is running. Airflow and unused UIs remain stopped; pilot reset to v1/none by the runner.
+P2 not started and requires user go-ahead. Next: review/suggest a P1 commit; do not start P2.
+To resume after reboot: `make colima-up`, `bash local/scripts/prepare_v2.sh`, `make db-up`, `make ui`;
+check required readiness and node resources. For local tests, run `make test-db-up` then `make ops-test`.
+No v1 data import or production migration is needed for this POC.
+
+New P1 settings:
+- OPS_POSTGRES_PASSWORD: generated locally with user authorization; stored only in gitignored .env.
+- OPS_DATABASE_URL: generated into ops-copilot-secrets; async app pool and schema initialization.
+- OPS_TEST_DATABASE_URL: optional test DB override; default helper uses loopback :55432/ops_test.
+- OPS_WORKER_ID: pod name via downward API (hostname outside the deployment).
+- OPS_LEASE_S: 180; OPS_RUNNER_CONCURRENCY: 4. OPS_DB_PATH removed.
+
+New targets: db-up, test-db-up, test-db-check. ops-up now includes Postgres. P1 starts empty and
+does not import v1 data; old SQLite PVC/data and both v1 output archives are retained.

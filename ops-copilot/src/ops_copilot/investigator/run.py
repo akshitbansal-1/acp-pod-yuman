@@ -19,10 +19,7 @@ async def run_investigation(app, ictx: InvestigationContext) -> tuple[str, int] 
     disabled, over the daily cap or failed. Never raises: the deterministic note stands."""
     if app.llm is None:
         return None
-    if app.store.llm_runs_today() >= app.settings.llm_max_runs_per_day:
-        log.warning("llm daily cap reached; skipping AI note for %s", ictx.run_id)
-        return None
-    app.store.record_llm_run(ictx.run_id)
+    # The ai_note job reserves its daily allowance under the live lease before calling us.
     try:
         report = await app.llm.investigate(ictx)
         return render_report(report, ictx.registry, ictx.results)

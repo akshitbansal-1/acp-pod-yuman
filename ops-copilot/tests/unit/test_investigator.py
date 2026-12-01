@@ -103,7 +103,7 @@ class FakeProm:
 
 
 class FakeStore:
-    def recent_deploys(self, hours):
+    async def recent_deploys(self, hours):
         return [{"service": "dummy-adserver", "track": "pilot", "version": "v2",
                  "started_at": datetime.now(UTC).isoformat(), "revision": "abc"}]
 

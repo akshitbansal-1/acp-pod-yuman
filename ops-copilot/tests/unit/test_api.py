@@ -1,85 +1,108 @@
+import asyncio
 import time
 
 import pytest
+import pytest_asyncio
 from conftest import payload, read_jsonl
-from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 
 from ops_copilot.main import create_app
 from ops_copilot.settings import Settings
 
 
-@pytest.fixture
-def client(config_dir, tmp_path):
-    s = Settings(config_dir=str(config_dir), db_path=str(tmp_path / "t.db"),
-                 local=True, dev=True, tick_s=3600)
-    with TestClient(create_app(s)) as c:
-        yield c
+@pytest_asyncio.fixture
+async def client(config_dir, database_url, monkeypatch):
+    monkeypatch.setenv("OPS_DATABASE_URL", database_url)
+    monkeypatch.setenv("OPS_CONFIG_DIR", str(config_dir))
+    settings = Settings(database_url=database_url, config_dir=str(config_dir),
+                        local=True, dev=True, tick_s=3600)
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            c.app = app
+            yield c
 
 
-def wait_for(fn, timeout=3.0):
-    end = time.time() + timeout
-    while time.time() < end:
-        if v := fn():
-            return v
-        time.sleep(0.05)
+async def wait_for(fn, timeout=3.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        value = fn()
+        if asyncio.iscoroutine(value):
+            value = await value
+        if value:
+            return value
+        await asyncio.sleep(0.05)
     raise AssertionError("condition not met")
 
 
-def post(c, src, rel):
-    r = c.post(f"/hooks/{src}", content=payload(rel))
+async def post(c, src, rel):
+    r = await c.post(f"/hooks/{src}", content=payload(rel))
     assert r.status_code == 202, r.text
     return r.json()["event_ids"]
 
 
-def test_health_and_unknown_source(client):
-    assert client.get("/healthz").json() == {"ok": True}
-    assert client.get("/readyz").status_code == 200  # no connectors configured in tests
-    assert client.post("/hooks/nope", content=b"{}").status_code == 404
-    assert client.post("/hooks/alertmanager", content=b"garbage").status_code == 422
+@pytest.mark.asyncio
+async def test_health_and_unknown_source(client):
+    assert (await client.get("/healthz")).json() == {"ok": True}
+    assert (await client.get("/readyz")).status_code == 200
+    assert (await client.post("/hooks/nope", content=b"{}")).status_code == 404
+    assert (await client.post("/hooks/alertmanager", content=b"garbage")).status_code == 422
 
 
-def test_deploy_event_recorded(client, out_dir):
-    assert len(post(client, "cdevents", "cdevents/service_deployed.json")) == 1
-    ev = client.get("/api/events", params={"kind": "deploy"}).json()
+@pytest.mark.asyncio
+async def test_deploy_event_recorded(client, out_dir):
+    assert len(await post(client, "cdevents", "cdevents/service_deployed.json")) == 1
+    ev = (await client.get("/api/events", params={"kind": "deploy"})).json()
     assert ev[0]["service"] == "dummy-adserver-b" and ev[0]["track"] == "pilot"
-    wait_for(lambda: (out_dir / "changes/changes.jsonl").exists())
-    assert read_jsonl(out_dir / "changes/changes.jsonl")[0]["version"] == "v2"
+    path = out_dir / "changes/changes.jsonl"
+    await wait_for(lambda: path.exists() and path.stat().st_size)
+    assert read_jsonl(path)[0]["version"] == "v2"
 
 
-def test_alert_opens_incident_once_and_resolves(client, out_dir):
-    post(client, "alertmanager", "alertmanager/firing.json")
+@pytest.mark.asyncio
+async def test_alert_opens_incident_once_and_resolves(client, out_dir):
+    await post(client, "alertmanager", "alertmanager/firing.json")
     inc_md = out_dir / "incidents/INC-0001/incident.md"
-    wait_for(lambda: inc_md.exists() and "AI investigation" in inc_md.read_text())
-    post(client, "alertmanager", "alertmanager/firing.json")  # repeat notification
-    post(client, "alertmanager", "alertmanager/resolved.json")
-    wait_for(lambda: client.get("/api/incidents", params={"status": "resolved"}).json())
-    incs = client.get("/api/incidents").json()
+    await wait_for(lambda: inc_md.exists() and "AI investigation" in inc_md.read_text())
+    await post(client, "alertmanager", "alertmanager/firing.json")
+    await post(client, "alertmanager", "alertmanager/resolved.json")
+
+    async def resolved():
+        return (await client.get("/api/incidents", params={"status": "resolved"})).json()
+
+    await wait_for(resolved)
+    incs = (await client.get("/api/incidents")).json()
     assert [i["id"] for i in incs] == ["INC-0001"]
     text = inc_md.read_text()
     assert "## Context" in text and "recent_changes" in text and "Placeholder" not in text
-    # context note, AI note, resolved
-    assert len(read_jsonl(out_dir / "notifications/notifications.jsonl")) == 3
-    [run] = client.get("/api/runs", params={"playbook": "triage_alert"}).json()
+    await wait_for(lambda: len(read_jsonl(out_dir / "notifications/notifications.jsonl")) == 3)
+    [run] = (await client.get("/api/runs", params={"playbook": "triage_alert"})).json()
     assert run["status"] == "done"
 
 
-def test_watchdog_never_opens_incident(client, out_dir):
-    post(client, "alertmanager", "alertmanager/watchdog.json")
-    time.sleep(0.5)
-    assert client.get("/api/incidents").json() == []
+@pytest.mark.asyncio
+async def test_watchdog_never_opens_incident(client, out_dir):
+    await post(client, "alertmanager", "alertmanager/watchdog.json")
+    await asyncio.sleep(0.5)
+    assert (await client.get("/api/incidents")).json() == []
 
 
-def test_service_resolved_from_namespace_match(client):
-    post(client, "alertmanager", "alertmanager/no_service_label.json")
-    ev = client.get("/api/events", params={"kind": "alert"}).json()
+@pytest.mark.asyncio
+async def test_service_resolved_from_namespace_match(client):
+    await post(client, "alertmanager", "alertmanager/no_service_label.json")
+    ev = (await client.get("/api/events", params={"kind": "alert"})).json()
     assert ev[0]["service"] == "dummy-adserver"
 
 
-def test_feedback_and_runs(client):
-    assert client.get("/api/runs/zzz").status_code == 404
-    assert client.post("/api/feedback", json={"run_id": "zzz", "rating": "up"}).status_code == 404
-    rid = client.app.state.ctx.store.create_run("deploy_verify", "s")
-    assert client.get(f"/api/runs/{rid}").json()["status"] == "running"
-    assert client.post("/api/feedback", json={"run_id": rid, "rating": "up"}).status_code == 201
-    assert client.post("/api/feedback", json={"run_id": rid, "rating": "meh"}).status_code == 422
-    assert client.post("/api/dev/tick").status_code == 202
+@pytest.mark.asyncio
+async def test_feedback_and_runs(client):
+    assert (await client.get("/api/runs/zzz")).status_code == 404
+    response = await client.post("/api/feedback", json={"run_id": "zzz", "rating": "up"})
+    assert response.status_code == 404
+    rid = await client.app.state.ctx.store.create_run("deploy_verify", "s")
+    assert (await client.get(f"/api/runs/{rid}")).json()["status"] == "running"
+    response = await client.post("/api/feedback", json={"run_id": rid, "rating": "up"})
+    assert response.status_code == 201
+    response = await client.post("/api/feedback", json={"run_id": rid, "rating": "meh"})
+    assert response.status_code == 422
+    assert (await client.post("/api/dev/tick")).status_code == 202
