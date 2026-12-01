@@ -229,49 +229,9 @@ Gitea connector: base URL `http://gitea-http.gitea:3000` (config key `connectors
   again; timeout 15 min). Setting `FAULT_report_03=fail` produces ONE `DagTaskFailed` incident, not
   one per retry.
 
-## M7: pluggability proof (about 3 days)
+## M7, M8
 
-- [ ] Second service `dummy-adserver-b` in namespace `adserver-b`, deployed by
-      `local/scripts/cd_deploy.sh` with `kubectl apply` (NOT ArgoCD); the script POSTs a CDEvent to
-      `/hooks/cdevents`. Add `config/services/dummy-adserver-b.yaml`. CDEvent body (adapter matches the
-      type prefix `dev.cdevents.service.deployed`; the adapter already exists and the service name,
-      track and version come from `customData`): see `tests/fixtures/payloads/cdevents/service_deployed.json`.
-- [ ] Provisioned Grafana alert rule for dummy-adserver-b error rate, contact point webhook to
-      `/hooks/grafana` (generic adapter; config block is in `docs/PLAN-REMAINING.md` below).
-- Done when: S7 passes (`cd_deploy.sh v2 latency` on dummy-adserver-b plus the Grafana rule ->
-  DeployEvent with `source=cdevents`; deploy run `fail`; the Grafana alert opens an incident through
-  `/hooks/grafana`; timeout 15 min) AND the milestone's diff touches only config, scripts, manifests
-  and (at most) the CDEvents adapter: no changes to core, playbooks or checks.
-
-Grafana generic source to add to `config/adapters.yaml`:
-```yaml
-  - name: grafana
-    type: generic
-    kind: alert
-    items: $.alerts[*]
-    map:
-      name: $.labels.alertname
-      status: $.status
-      severity: $.labels.severity
-      service: $.labels.service
-      fingerprint: $.fingerprint
-      starts_at: $.startsAt
-      labels: $.labels
-      annotations: $.annotations
-```
-
-## M8: hardening and handover (about 1 week)
-
-- [ ] `make scenarios` runs S1 to S8 and writes `local/out/scenario-report.md` (pass/fail, detection
-      time, notes). (The runner already writes the report for the scenarios it ran; extend it to the
-      full list and add the `scenarios` target.)
-- [ ] Feedback via `/api/feedback` already stored; add `make rate RUN= RATING=`.
-- [ ] `firehydrant` source and sink adapters built ONLY from recorded fixture payloads with unit
-      tests (no live calls). Same for a disabled `slack` notifier.
-- [ ] README: architecture, how to add a service, how to add an adapter, how to add a check.
-- Done when: `make nuke && make all PROFILE=full && make scenarios` passes end to end on a fresh
-  Colima VM. (`make all` currently runs colima-up, cluster-up, platform-up, seed only; extend it
-  to cover seed-gitops, ops-up, logs-setup, k6 and Airflow as needed.)
+Replaced by `docs/PLAN-V2.md` (P4 to P6), decided 2026-12-01.
 
 ## Scenario table (acceptance tests)
 
@@ -283,10 +243,10 @@ Grafana generic source to add to `config/adapters.yaml`:
 | S4 | deploy-pilot v2 newlog | pilot_vs_master passes every round; new_error_logs fails; run fail | 10 min |
 | S5 | deploy-pilot v2 crash | AdserverPodRestarting incident; triage note lists the v2 pilot deploy under recent changes; the AI note cites it | 10 min |
 | S6 | nodepool_full.sh | exactly one DagCapacityOrSharedFailure incident whose note mentions FailedScheduling and pool airflow-workers; after nodepool_free.sh tasks run again | 15 min |
-| S7 | cd_deploy.sh v2 latency on dummy-adserver-b + Grafana rule | DeployEvent source=cdevents; deploy run fail; Grafana alert opens incident via /hooks/grafana | 15 min |
+| S7 | cd_deploy.sh v2 latency on dummy-adserver-b + Grafana rule | see `docs/PLAN-V2.md` P6 task 2 | 15 min |
 | S8 | 5 x (deploy-pilot none, load RATE=400 mid-run, then 200) | 0 runs end fail | 90 min |
 
-S1 to S4 and S8 are implemented in `local/scenarios/run.py` and pass. Add S5 to S7 there.
+S1 to S6 and S8 are implemented in `local/scenarios/run.py`. S9 to S13 are defined in `docs/PLAN-V2.md`.
 
 ## Later (not in this plan)
 Production shadow mode (sinks stay file/test channel), FireHydrant notes on one service, Argo Rollouts

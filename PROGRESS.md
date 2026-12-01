@@ -1,10 +1,11 @@
 # PROGRESS
 
-Current milestone: **M5 done (fake and real model). Next: M6 (Airflow + DAG watch).**
-Last updated: 2026-11-02. Commit `63ab4b0` is M3+M4; M5 is uncommitted work on top of it.
+Current milestone: **v2 re-architecture planned (`docs/PLAN-V2.md`), not started; next is P0. M6 paused (built, S6 not verified; redone in PLAN-V2 P6).**
+Last updated: 2026-12-01. M6 and the v2 design are preserved in the pre-P0 checkpoint commit.
 
-A new session should read, in this order: this file, then `docs/PLAN-REMAINING.md` (exact spec for
-M5 to M8, copied from the original plan), then `docs/AGENTIC-ROADMAP.md` (optional follow-up after M5).
+A new session should read, in this order: this file, then `docs/ARCHITECTURE-V2.md` (target design),
+then `docs/PLAN-V2.md` (phases P0 to P6 with "Done when" checks), then `docs/PLAN-REMAINING.md` (original
+M5 and M6 spec, still the reference for how M5/M6 behave), then `docs/AGENTIC-ROADMAP.md` (optional follow-up).
 
 ## 0. Rules for the implementing agent (from the original plan)
 - One milestone at a time, in order. Do not start the next until every "Done when" passes.
@@ -18,6 +19,8 @@ M5 to M8, copied from the original plan), then `docs/AGENTIC-ROADMAP.md` (option
 - Never commit secrets (`.env` is gitignored). Simplest code that passes. Log deviations here.
 
 ## 1. Locked stack
+The v2 decisions below (2026-12-01) replace the SQLite and asyncio-queue parts of this section once
+PLAN-V2 phases land; until then this section describes the running code.
 Colima (profile `ops-lab`, 6 CPU / 10 GB, Mac has 16 GB) + kind `ops-lab` (3 nodes: control-plane,
 worker `pool=apps`, worker `pool=airflow-workers` tainted `dedicated=airflow:NoSchedule`) + Helm via
 helmfile. Gitea (sqlite) holds repos `ops/gitops` and `ops/dags`; ArgoCD watches `ops/gitops`;
@@ -36,6 +39,19 @@ Decisions made after the original plan (2026-11-02, user):
 3. The agent has NO actions for now: read-only tools, output is notes only. This also parks the
    roadmap's "agent advises on verification" and "approved actions" phases as shadow/design only.
 
+Decisions made 2026-12-01 (user), detailed in `docs/ARCHITECTURE-V2.md` section 1:
+4. Split into capture service, workers, API service and React dashboard.
+5. Event bus is the Kafka client API; Redpanda in the lab, real Kafka in production.
+6. State in Postgres (replaces SQLite); long-running work runs as Postgres jobs, Kafka is intake only.
+7. Each service owns a profile YAML next to its deployable (`apps/<service>/ops-profile.yaml` in gitops,
+   outside ArgoCD-synced paths). Workers read profiles from Git/GCS: full sync every 120 s plus a read at the
+   deploy's commit. Delivery stays swappable behind the `ProfileSource` interface (ConfigMap or Kafka later).
+8. M6 paused; its open checks move to PLAN-V2 P6. Old M7 and M8 are replaced by PLAN-V2 P4 to P6.
+9. Airflow: shared `dag-defaults.yaml` plus opt-in `dag-watch.yaml` in `ops-copilot/` of the DAG source; opt-in
+   limits deploy verification and per-DAG alerts, pool capacity alerts still cover every DAG.
+10. Read-only `GITHUB_TOKEN` (user supplies it in `.env`) for GitHub-hosted profiles and the code diff the AI
+    investigator cites when a deploy fails.
+
 ## 2. Status
 | Milestone | State |
 |---|---|
@@ -45,11 +61,10 @@ Decisions made after the original plan (2026-11-02, user):
 | M3 deploy verification on metrics | done: S1, S2, S3, S8 pass |
 | M4 logs | done: S4 passes, S1-S3 re-pass with logs in the loop |
 | M5 triage + AI investigator | done: S5 passes in fake and anthropic mode, S2 AI note verified, S1-S4 pass |
-| M6 Airflow + DAG watch | not started (airflow release not installed) |
-| M7 pluggability proof | not started |
-| M8 hardening and handover | not started |
+| M6 Airflow + DAG watch | code + unit tests done (123 pass); Airflow installed and detection verified live; S6 and FAULT_report_03 checks NOT run; Colima stopped by user (see section 10) |
+| v2 re-architecture (PLAN-V2 P0 to P6) | planned, not started |
 
-Quality: 108 unit tests, `ruff` clean (`make ops-test`).
+Quality: 123 unit tests, `ruff` clean (`make ops-test`, verified 2026-12-01).
 
 ## 3. Resume the environment (after a reboot or a fresh terminal)
 ```
@@ -89,10 +104,11 @@ Flow: `POST /hooks/{source}` (`main.py`) -> source adapter `parse()` -> `Event` 
   `record_change` -> `changes/changes.jsonl`; extra methods `find_open`, `list_incidents`),
   `file_notifier` (`notifications/YYYY-MM-DD.md` + `.jsonl`).
 - **Connectors** (`connectors/`): prometheus (`query`, `query_range`), alertmanager (`active_alerts`),
-  kubernetes (sync: `list_pods/events/nodes/deployments`), opensearch (`error_docs`, redacts `msg`).
+  kubernetes (sync: `list_pods/events/nodes/deployments/list_pods_on_node`), airflow (`task_instances(state,
+  **filters)` over `POST /api/v1/dags/~/dagRuns/~/taskInstances/list`, basic auth from `AIRFLOW_USER/PASSWORD`;
+  the `airflow_tasks` investigator tool uses it), opensearch (`error_docs`, redacts `msg`).
   `gitea` (`commit_diff(sha)` via `/ops/gitops/commit/<sha>.diff`, unauthenticated; the API form
-  `/api/v1/repos/ops/gitops/git/commits/<sha>.diff` also works). Missing (still "not implemented yet"
-  warning at startup): `airflow` (M6). `opensearch` gained `search_docs(match, since, text, level)`.
+  `/api/v1/repos/ops/gitops/git/commits/<sha>.diff` also works). `opensearch` gained `search_docs(match, since, text, level)`.
 - **Config** (`config.py`): `adapters.yaml`, `signals/`, `archetypes/`, `services/`, `local.yaml`
   merged last when `OPS_LOCAL=1`. Resolved per service into `ResolvedService` (rendered PromQL, merged
   verify settings). A ConfigMap cannot hold paths, so `make ops-config` flattens `/` to `__` and the
@@ -116,7 +132,15 @@ Flow: `POST /hooks/{source}` (`main.py`) -> source adapter `parse()` -> `Event` 
   "Context" note + notify, then the investigator (if enabled and under the daily cap) and a second
   note + notify. One `runs` row per triage (`playbook=triage_alert`, status `done`, `data.ai`).
   `Router._alert` is gone; the router only skips `ignore_alerts` and calls `ctx.triage`.
-  `watch_dags` does not exist yet (M6).
+  `playbooks/watch_dags.py` (`WatchDags.on_tick`, called by the router on every `TickEvent`): runs the
+  detectors in `checks/dag_checks.py` (`stuck`, `slow`, `failed`; plain functions over the airflow
+  connector, not registered in `CHECKS`), groups anomalies by (detector, pool, queue) in `build_alerts`
+  (3+ task instances over 2+ DAGs = one `DagCapacityOrSharedFailure` critical alert, else one
+  `DagTaskStuck/Slow/Failed` warning per DAG; all carry label `namespace=airflow`), puts the AlertEvents
+  on the same queue as external alerts, dedups per fingerprint for `dedup_min` (60) using the SQLite
+  table `dag_alerts`, and emits a `resolved` AlertEvent for stuck/slow alerts whose condition is gone
+  (failed alerts are events, never auto-resolved). Thresholds: `dag_watch` block in `adapters.yaml`
+  (`stuck_min 10`, `slow_min 10`, `slow_factor 3`, ...), `local.yaml` overrides to 3 and 2 min.
 - **Store** (`store.py`): SQLite tables `events`, `runs`, `feedback`, `llm_usage` (daily cap:
   `record_llm_run`, `llm_runs_today`). `recent_deploys(hours)` exists.
 - **API**: `/healthz /readyz /hooks/{source} /api/events /api/runs /api/runs/{id} /api/incidents
@@ -137,6 +161,14 @@ Local verify settings (`config/local.yaml`): window 2m, warmup 120 s, interval 6
 fail after 2 consecutive failing rounds. Production-like defaults are in the archetype (300/120/15).
 
 ## 6. Deviations from the plan (and why)
+- 2026-12-01 pre-P0 checkpoint: user authorized committing the existing work after build verification.
+  No source fixes were needed: Ruff and all 123 tests pass; `uv build` produces both sdist and wheel.
+  The sandbox requires `UV_CACHE_DIR=/private/tmp/ops-lab-uv-cache`; package build needed network
+  access to fetch the declared hatchling dependency. These are environment constraints, not code defects.
+  P6 follow-up remains the unverified live M6 acceptance checks and capacity issues in section 10;
+  package/unit checks do not establish S6 correctness. Container build is not yet verified (Colima stopped).
+- The referenced CLAUDE.md section 5 "Web search session" is absent. User explicitly authorized
+  internet web search on 2026-12-01; use official API documentation and retain required URL citations.
 - Airflow chart pinned to 1.16.0 (Airflow 2.10.5); newer charts ship Airflow 3.x.
 - Helm is v4.3.0; `helm-diff` installed with `--verify=false`.
 - Colima uses a dedicated profile `ops-lab` at 6 CPU / 10 GB (Mac has 16 GB); the user's `default`
@@ -225,3 +257,74 @@ small: do not run more real-model scenarios than needed.
 - M5 [x] checks `recent_changes firing_alerts k8s_snapshot`, `triage_alert`, investigator (fake + anthropic client,
   tools, render), gitea connector, S5. Verified in fake and anthropic mode.
 - Scenario results history: `local/out/scenario-report.md` (last invocation only).
+
+## 10. M6 handover (2026-11-02, Colima stopped at the user's request: laptop was lagging)
+Built (uncommitted): `local/values/airflow.yaml.gotmpl` (helmfile points at it), `local/dags-seed/dag_factory.py`
+(pushed to `ops/dags` by `make seed-dags`), `connectors/airflow.py`, `checks/dag_checks.py`,
+`playbooks/watch_dags.py`, store table `dag_alerts`, `Config.dag_watch`, `k8s_snapshot` reports CPU
+requested vs allocatable of `pool=airflow-workers` nodes for `Dag*` alerts and caps pod evidence at 10,
+`airflow_tasks` investigator tool, `local/manifests/hog.yaml`, scripts `nodepool_full.sh`,
+`nodepool_free.sh`, `airflow_setup.sh` (creates `ml_pool`), `dag_fault.sh`, `seed_dags.sh`; Make targets
+`airflow-up airflow-setup seed-dags dag-fault nodepool-full nodepool-free`; scenario S6 in `local/scenarios/run.py`.
+Verified live: connector + `/readyz`, detectors, one `DagCapacityOrSharedFailure` per (pool, queue) during the first-unpause burst,
+auto-resolve of stuck alerts.
+
+Resume checklist:
+1. `make colima-up`, wait for pods, `make ui`. Airflow state is on the postgres PVC (survives).
+2. The last `make airflow-up` (adds `scheduler.parsing_processes 1`, `min_file_process_interval 60`, `webserver.workers 2`,
+   helmfile `timeout: 900`) was killed mid-way; rerun it. If the post-upgrade migrations hook times out,
+   the resources are still applied; check `kubectl -n airflow get pods`.
+3. `make ops-reload` (picks up the k8s_snapshot pod cap), then `make airflow-setup` if `ml_pool` is missing,
+   `make seed-dags` if the DAG repo changed.
+4. `make scenario S=S6`, then `make dag-fault DAG=report_03 FAULT=fail` and expect ONE `DagTaskFailed` incident
+   (then `FAULT=none`), then S1-S5 regression (`ops-test` is green).
+
+Deviations / findings (M6):
+- Postgres image `bitnami/postgresql:16.1.0-debian-11-r15` is gone from Docker Hub: values set `postgresql.image.repository: bitnamilegacy/postgresql`.
+- Triggerer and Redis disabled (memory). `dags_are_paused_at_creation: False` (else DAGs never run).
+- The Colima VM (10 GB, 6 CPU) is overloaded by Airflow on top of the rest of the lab: load average 50-110, kswapd active,
+  scheduler/webserver liveness kills and 5+ min migration hooks. Mitigations in values: `core.parallelism: 6`, relaxed
+  liveness probes, 1 parser process, 2 gunicorn workers. With parallelism 6 the 35 DAGs (about 100 tasks per 10 min) cannot
+  all run every interval, so DAG runs are skipped; accepted for the lab. Not yet confirmed that these mitigations are enough.
+  Options if still too heavy: stop OpenSearch Dashboards during M6, run fewer `report_*` DAGs, or raise Colima memory/CPU (user's call).
+- `scheduled` task instances have no `queued_when`, so the stuck detector only sees `queued` ones (pods created but not running).
+- `failed` window is since the previous tick (minus 5 s); `failed` alerts are never auto-resolved (they are events).
+- Per-DAG alerts are suppressed while a capacity alert covers the same detector/pool/queue; an alert resolves when its condition
+  (not its alert shape) disappears.
+
+### 10.1 Resume attempt (2026-11-03) and current lab state
+
+Done: Colima up, `make airflow-up` OK (stuck helm rev 6 `pending-upgrade` fixed by deleting secret `sh.helm.release.v1.airflow.v6`; webserver `startupProbe` failureThreshold 30 added), `make ops-reload` OK.
+
+Findings:
+- S6 first attempts failed because the scenario never starved the pool: hog (1 cpu) left room for a 500m worker, then pending workers only waited for running ones to finish (<3 min). Fix: hog request 250m and `nodepool_full.sh` over-subscribes hogs (n+8) so freed capacity goes to hogs. A manual run then raised INC-0066 `DagCapacityOrSharedFailure` (4 DAGs, note has FailedScheduling and `airflow-workers` node CPU 5600m/6000m).
+- `local/scenarios/run.py` `get()` timeout 15 -> 60 s (API sometimes answers in 3 s+ under load).
+- The Colima VM (6 CPU / 10 GB) is saturated by Airflow (load avg 100-200, kube API timeouts, probes killing pods). Stopping the scheduler dropped load 119 -> 46 within 90 s. Not a code problem: lab capacity.
+
+Mitigations applied live (NOT yet reverted; undo before M7 / S1-S5 regression):
+- `k6` scaled to 0 (`make load` or `kubectl -n load scale deploy/k6 --replicas=1` to restore).
+- ArgoCD (all deployments + application-controller sts), Grafana, OpenSearch Dashboards scaled to 0 (restore with replicas 1 each).
+- DAGs `report_10`..`report_29` paused in Airflow (35 -> 15 active DAGs).
+- `airflow-scheduler` scaled to 0 (restore: replicas 1). `hog` replicas 0.
+
+Still open: S6 pass run, `report_03` FAULT=fail check, S1-S5 regression, M6 done criteria.
+
+### 10.2 Trim + stop (2026-11-03, Colima stopped again at the user's request: work hours)
+
+- User chose "Trim Airflow": `dag_factory.py` now makes `report_00..07` + `train_00..01` (deviation from spec 30 + 5), reseeded to Gitea. Scheduler scaled back to 1.
+- Even at 10 DAGs the VM load stayed ~45-55 (sys CPU ~40%, run queue 80+, 10 task pods at once): the trim alone did not fix it. Likely next levers: lower `core.parallelism` to 3, `OPS` S6 on a bigger VM (Colima 8 CPU / 12 GB) or fewer lab components running during M6.
+- Colima profile `ops-lab` stopped. Cluster state when stopped: k6, ArgoCD, Grafana, OpenSearch Dashboards at 0 replicas, `report_10..29` paused (DAG files now gone from the repo), hog 0. Restore these after M6 (see 10.1).
+- On resume: `make colima-up`, `make ui`, check scheduler/webserver Ready, then S6 + `report_03` fail check.
+
+## 11. P0 preparation (2026-12-01)
+
+This checklist supersedes the M6 resume instructions above: Airflow stays scaled to 0 until P4.
+
+- [ ] Preserve M6 and v2 design in a checkpoint commit (user authorized).
+  Pre-commit verification: Ruff clean; 123 tests passed in 7.10 s; sdist and wheel built successfully.
+- [ ] Resume Colima, scale Airflow components to 0, restore k6, ArgoCD, Grafana and OpenSearch Dashboards.
+- [ ] Verify readiness and fake LLM mode; run S1-S5 and save `local/out/baseline-v1-report.md`.
+- [ ] Move incidents, notifications and deploys to `local/out/archive-v1/` without deleting data.
+- [ ] Record node resource baseline, present acceptance evidence, update docs and phase status.
+
+P1 has not started. Its implementation plan requires user approval after P0 passes. P2 is out of scope.

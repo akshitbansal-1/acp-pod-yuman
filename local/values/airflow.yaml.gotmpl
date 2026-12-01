@@ -1,0 +1,53 @@
+executor: KubernetesExecutor
+# Scheduler, webserver and the bundled Postgres stay on the apps pool.
+nodeSelector: {pool: apps}
+# The Colima VM is CPU-starved when many task pods start at once; keep probes from killing the
+# control plane pods during such bursts.
+scheduler:
+  livenessProbe: {timeoutSeconds: 60, failureThreshold: 10}
+webserver:
+  livenessProbe: {timeoutSeconds: 20, failureThreshold: 10}
+  startupProbe: {timeoutSeconds: 20, failureThreshold: 30, periodSeconds: 10}
+  defaultUser:
+    username: {{ requiredEnv "AIRFLOW_USER" | quote }}
+    password: {{ requiredEnv "AIRFLOW_PASSWORD" | quote }}
+    role: Admin
+    email: ops@example.local
+    firstName: ops
+    lastName: ops
+# Task pods (KubernetesExecutor pod template) go to the tainted airflow pool.
+workers:
+  nodeSelector: {pool: airflow-workers}
+  tolerations:
+    - {key: dedicated, operator: Equal, value: airflow, effect: NoSchedule}
+  resources:
+    requests: {cpu: 500m}
+# Lab saves memory: no deferrable operators are used.
+triggerer: {enabled: false}
+redis: {enabled: false}
+# bitnami/postgresql tags were removed from Docker Hub; the legacy repo keeps them.
+postgresql:
+  image: {repository: bitnamilegacy/postgresql}
+statsd: {enabled: true}
+dags:
+  gitSync:
+    enabled: true
+    repo: http://gitea-http.gitea:3000/ops/dags.git
+    branch: main
+    ref: main
+    subPath: ""
+    wait: 30
+config:
+  core:
+    load_examples: "False"
+    dags_are_paused_at_creation: "False"
+    # 35 DAGs start at once on first unpause; cap running task pods (each is ~300 MB and a CPU burst) so the 10 GB VM survives.
+    parallelism: "6"
+  # Lab VM is small: one parser process, fewer webserver workers, slower DAG re-parsing.
+  scheduler:
+    parsing_processes: "1"
+    min_file_process_interval: "60"
+  webserver:
+    workers: "2"
+  api:
+    auth_backends: airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session

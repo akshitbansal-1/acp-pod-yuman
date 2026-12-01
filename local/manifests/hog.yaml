@@ -1,0 +1,21 @@
+# CPU hog for the airflow-workers pool. Scaled by nodepool_full.sh / nodepool_free.sh.
+apiVersion: v1
+kind: Namespace
+metadata: {name: capacity}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: hog, namespace: capacity}
+spec:
+  replicas: 0
+  selector: {matchLabels: {app: hog}}
+  template:
+    metadata: {labels: {app: hog}}
+    spec:
+      nodeSelector: {pool: airflow-workers}
+      tolerations:
+        - {key: dedicated, operator: Equal, value: airflow, effect: NoSchedule}
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.9
+          resources: {requests: {cpu: "250m"}}

@@ -1,9 +1,6 @@
 import asyncio
-import logging
 
 from .models import AlertEvent, DeployEvent, TickEvent
-
-log = logging.getLogger(__name__)
 
 
 class Router:
@@ -20,4 +17,4 @@ class Router:
             if event.name not in self.ctx.config.ignore_alerts:
                 await self.ctx.triage.handle(event)
         elif isinstance(event, TickEvent):
-            log.debug("tick at %s", event.at)
+            await self.ctx.watch_dags.on_tick(event)

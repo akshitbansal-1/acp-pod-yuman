@@ -21,7 +21,7 @@ OUT = ROOT / "local" / "out"
 
 
 def get(url: str):
-    with urllib.request.urlopen(url, timeout=15) as r:
+    with urllib.request.urlopen(url, timeout=60) as r:
         return json.load(r)
 
 
@@ -160,6 +160,39 @@ def s5(res: dict):
     return "pilot v2" in recent and bool(cites)
 
 
+def s6(res: dict):
+    """Fill the airflow-workers pool: task pods stay Pending, DAG tasks stay queued, ONE capacity
+    incident mentioning FailedScheduling and the pool; after freeing it tasks run again."""
+    name = "DagCapacityOrSharedFailure"
+    wait_for(lambda: not open_incidents(name), 600, 15, f"previous {name} incident to resolve")
+    t0 = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def since_t0() -> list[dict]:
+        return [i for i in get(f"{OPS}/api/incidents") if i["name"] == name and i["opened_at"] >= t0]
+    try:
+        log(sh("local/scripts/nodepool_full.sh").strip())
+        inc = wait_for(lambda: since_t0()[:1] and since_t0()[0], 12 * 60, 15, f"{name} incident")
+        res["run"] = inc["id"]
+        path = OUT / "incidents" / inc["id"] / "incident.md"
+        wait_for(lambda: "FailedScheduling" in path.read_text(), 3 * 60, 10, "FailedScheduling in note")
+        text = path.read_text()
+        noted = "FailedScheduling" in text and "airflow-workers" in text
+    finally:
+        log(sh("local/scripts/nodepool_free.sh").strip())
+
+    def recovered() -> bool:
+        pods = json.loads(sh("kubectl", "--context", "kind-ops-lab", "-n", "airflow", "get", "pods",
+                             "-o", "json"))["items"]
+        pending = [p for p in pods if p["status"]["phase"] == "Pending"]
+        running = [p for p in pods if p["metadata"]["name"].startswith("report")
+                   and p["status"]["phase"] in ("Running", "Succeeded")]
+        return not pending and bool(running) and not open_incidents(name)
+    wait_for(recovered, 8 * 60, 15, "tasks to run again and the incident to resolve")
+    incidents = since_t0()
+    res["notes"] = f"incidents={[i['id'] for i in incidents]} note_has_FailedScheduling_and_pool={noted}"
+    return noted and len(incidents) == 1
+
+
 def s8(res: dict):
     bad, runs = [], []
     try:
@@ -193,6 +226,8 @@ SCENARIOS = {
     "S4": ("deploy-pilot v2 FAULT=newlog -> metrics pass, new_error_logs fails, run fail", s4),
     "S5": ("deploy-pilot v2 FAULT=crash -> restarts incident, triage lists the deploy, AI note "
            "cites it", s5),
+    "S6": ("nodepool_full -> one DagCapacityOrSharedFailure incident (FailedScheduling, "
+           "airflow-workers); tasks run again after nodepool_free", s6),
     "S8": ("5x clean deploy with load spike -> no run ends fail", s8),
 }
 

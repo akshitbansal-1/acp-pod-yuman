@@ -24,6 +24,7 @@ class AppContext:
     queue: Any = None
     deploy_verify: Any = None
     triage: Any = None
+    watch_dags: Any = None
     llm: Any = None
 
 

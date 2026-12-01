@@ -15,7 +15,7 @@ export REPO_ROOT
 export
 ANTHROPIC_FROM_ENV_FILE := $(foreach v,ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL,$(if $(filter file,$(origin $(v))),$(v)))
 
-.PHONY: logs-setup scenario lint-config ops-image ops-config ops-secrets ops-up ops-reload ops-test adserver-image seed-gitops k6 deploy-pilot promote reset load prereqs colima-up cluster-up platform-up seed ui ui-stop down nuke all
+.PHONY: airflow-up airflow-setup seed-dags dag-fault nodepool-full nodepool-free logs-setup scenario lint-config ops-image ops-config ops-secrets ops-up ops-reload ops-test adserver-image seed-gitops k6 deploy-pilot promote reset load prereqs colima-up cluster-up platform-up seed ui ui-stop down nuke all
 
 prereqs:
 	@for b in colima docker docker-buildx kind kubectl helm helmfile uv jq yq; do \
@@ -98,6 +98,28 @@ reset:
 
 load:
 	$(KUBECTL) -n load set env deploy/k6 RATE=$(or $(RATE),200)
+
+# ---- Airflow (M6; excluded from platform-up PROFILE=full) ----
+airflow-up:
+	cd local && helmfile --kube-context $(KCTX) -l name=airflow sync
+
+# creates ml_pool; needs the Airflow webserver Running
+airflow-setup:
+	local/scripts/airflow_setup.sh
+
+# needs `make ui` (Gitea on :3001)
+seed-dags:
+	local/scripts/seed_dags.sh
+
+dag-fault:
+	@test -n "$(DAG)" || (echo "usage: make dag-fault DAG=report_03 FAULT=fail|slow|none"; exit 1)
+	local/scripts/dag_fault.sh $(DAG) $(or $(FAULT),none)
+
+nodepool-full:
+	local/scripts/nodepool_full.sh
+
+nodepool-free:
+	local/scripts/nodepool_free.sh
 
 # ---- ops-copilot ----
 ops-test:

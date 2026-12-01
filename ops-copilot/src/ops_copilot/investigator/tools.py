@@ -183,6 +183,18 @@ class ToolBox:
                 "note": f"showing {MAX_DIFF_LINES} of {shown} lines" if shown else ""}
 
     async def t_airflow_tasks(self, state: str, minutes_back: int) -> dict:
-        if self.rc.connectors.get("airflow") is None:
+        af = self.rc.connectors.get("airflow")
+        if af is None:
             return {"error": "airflow connector not available"}
-        raise NotImplementedError("airflow connector arrives with M6")
+        mins = _clamp(minutes_back, 1, 1440)
+        since = datetime.now(UTC) - timedelta(minutes=mins)
+        # queued/scheduled/running are current states; finished ones are cut by end time
+        filters = {"end_date_gte": since} if state in ("failed", "success") else {}
+        tis = await af.task_instances([state], **filters)
+        groups = Counter((t["dag_id"], t["pool"], t["queue"]) for t in tis)
+        rows = [{"dag_id": d, "pool": p, "queue": q, "count": n}
+                for (d, p, q), n in groups.most_common(20)]
+        ev = self._evidence("airflow", f"{len(tis)} Airflow task instance(s) {state} in the last "
+                            f"{mins}m across {len(groups)} DAG/pool group(s)")
+        return {"evidence_id": ev, "groups": rows,
+                "note": f"showing {len(rows)} of {len(groups)}" if len(groups) > 20 else ""}

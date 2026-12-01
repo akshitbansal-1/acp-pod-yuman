@@ -13,6 +13,7 @@ from .lint_config import check_config
 from .models import AlertEvent, TickEvent
 from .playbooks.deploy_verify import DeployVerify
 from .playbooks.triage_alert import TriageAlert
+from .playbooks.watch_dags import WatchDags
 from .queue import EventQueue
 from .router import Router
 from .scheduler import run_scheduler
@@ -49,6 +50,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 logging.getLogger(__name__).warning("prometheus unreachable; skipped config check")
         ctx.deploy_verify = DeployVerify(ctx)
         ctx.triage = TriageAlert(ctx)
+        ctx.watch_dags = WatchDags(ctx)
         ctx.queue = EventQueue(Router(ctx).handle, settings.workers)
         ctx.queue.start()
         sched = asyncio.create_task(run_scheduler(ctx.queue, settings.tick_s))

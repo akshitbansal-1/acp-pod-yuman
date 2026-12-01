@@ -4,7 +4,7 @@ import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from .models import Event
+from .models import AlertEvent, Event
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS feedback (
   id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, rating TEXT, comment TEXT, ts TEXT);
 CREATE TABLE IF NOT EXISTS llm_usage (
   id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, ts TEXT);
+CREATE TABLE IF NOT EXISTS dag_alerts (
+  fingerprint TEXT PRIMARY KEY, emitted_at TEXT, active INTEGER, payload TEXT);
 """
 
 
@@ -126,3 +128,19 @@ class Store:
         rows = self._exec("SELECT COUNT(*) AS n FROM llm_usage WHERE ts>=?",
                           (midnight.isoformat(),))
         return rows[0]["n"]
+
+    # DAG watch: alerts emitted by watch_dags (dedup window and auto-resolve)
+    def dag_alert_emitted_at(self, fingerprint: str) -> datetime | None:
+        rows = self._exec("SELECT emitted_at FROM dag_alerts WHERE fingerprint=?", (fingerprint,))
+        return datetime.fromisoformat(rows[0]["emitted_at"]) if rows else None
+
+    def dag_alert_save(self, alert: AlertEvent, at: datetime) -> None:
+        self._exec("INSERT OR REPLACE INTO dag_alerts VALUES (?,?,?,?)",
+                   (alert.fingerprint, at.isoformat(), 1, alert.model_dump_json()))
+
+    def dag_alerts_active(self) -> list[AlertEvent]:
+        rows = self._exec("SELECT payload FROM dag_alerts WHERE active=1")
+        return [AlertEvent.model_validate_json(r["payload"]) for r in rows]
+
+    def dag_alert_clear(self, fingerprint: str) -> None:
+        self._exec("UPDATE dag_alerts SET active=0 WHERE fingerprint=?", (fingerprint,))

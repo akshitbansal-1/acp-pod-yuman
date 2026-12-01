@@ -64,6 +64,11 @@ class Config:
         return set(self.adapters.get("ignore_alerts", []))
 
     @property
+    def dag_watch(self) -> dict:
+        """Thresholds of watch_dags: adapters.yaml `dag_watch`, local.yaml on top."""
+        return deep_merge(self.adapters.get("dag_watch", {}), self.local.get("dag_watch", {}))
+
+    @property
     def out_dir(self) -> Path:
         return Path(self.adapters.get("out_dir", "/ops-out"))
 

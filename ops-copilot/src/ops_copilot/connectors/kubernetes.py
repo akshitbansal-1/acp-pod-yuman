@@ -25,6 +25,11 @@ class KubernetesConnector:
         self._init()
         return self._core.list_namespaced_pod(namespace, label_selector=label_selector).items
 
+    def list_pods_on_node(self, node_name: str):
+        self._init()
+        return self._core.list_pod_for_all_namespaces(
+            field_selector=f"spec.nodeName={node_name}").items
+
     def list_events(self, namespace: str):
         self._init()
         return self._core.list_namespaced_event(namespace).items

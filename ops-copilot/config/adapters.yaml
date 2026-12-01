@@ -17,3 +17,4 @@ links:
   grafana: http://localhost:3000
   dashboards: http://localhost:5601
   gitea: http://localhost:3001
+dag_watch: {stuck_min: 10, slow_min: 10, slow_factor: 3, group_min_tasks: 3, group_min_dags: 2, dedup_min: 60}

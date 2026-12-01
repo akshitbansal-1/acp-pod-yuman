@@ -8,6 +8,20 @@ from .base import RunContext
 
 EVENT_WINDOW_MIN = 30
 TOP_EVENTS = 20
+TOP_PODS = 10
+AIRFLOW_NODES = "pool=airflow-workers"
+
+
+def cpu_millis(q: str | None) -> int:
+    if not q:
+        return 0
+    return int(q[:-1]) if q.endswith("m") else int(float(q) * 1000)
+
+
+def requested_cpu_millis(pods) -> int:
+    return sum(cpu_millis((c.resources.requests or {}).get("cpu"))
+               for p in pods if p.status.phase not in ("Succeeded", "Failed")
+               for c in p.spec.containers if c.resources)
 
 
 def pod_problem(pod) -> str | None:
@@ -54,8 +68,9 @@ class K8sSnapshot:
             if why:
                 msg = f"{p.metadata.name}: {why}"
                 problems.append(msg)
-                evidence.append(ctx.evidence(
-                    "k8s", msg, command=f"kubectl -n {ns} describe pod {p.metadata.name}"))
+                if len(problems) <= TOP_PODS:  # the summary line still counts all of them
+                    evidence.append(ctx.evidence(
+                        "k8s", msg, command=f"kubectl -n {ns} describe pod {p.metadata.name}"))
         cutoff = datetime.now(UTC) - timedelta(minutes=EVENT_WINDOW_MIN)
         groups: Counter = Counter()
         sample: dict = {}
@@ -70,9 +85,26 @@ class K8sSnapshot:
             evidence.append(ctx.evidence(
                 "k8s", f"{n}x Warning {reason} on {kind}/{name}: {sample[(reason, kind, name)]}",
                 command=f"kubectl -n {ns} get events --field-selector type=Warning"))
+        nodes = []
+        if getattr(ctx.event, "name", "").startswith("Dag"):
+            nodes = await self._pool_nodes(ctx, k8s, evidence)
         status = "warn" if problems or groups else "pass"
         summary = (f"{len(problems)} abnormal pod(s), {len(groups)} Warning event group(s) in "
                    f"{ns}" if status == "warn" else f"all pods healthy in {ns}, no Warning events")
         return CheckResult(check=self.name, status=status, summary=summary, evidence=evidence,
                            data={"namespace": ns, "abnormal_pods": problems,
-                                 "warning_events": len(groups)})
+                                 "warning_events": len(groups), "nodes": nodes})
+
+    @staticmethod
+    async def _pool_nodes(ctx: RunContext, k8s, evidence: list) -> list[str]:
+        """CPU requested vs allocatable on the Airflow worker nodes (DAG alerts only)."""
+        rows = []
+        for n in await asyncio.to_thread(k8s.list_nodes, AIRFLOW_NODES):
+            pods = await asyncio.to_thread(k8s.list_pods_on_node, n.metadata.name)
+            used, alloc = requested_cpu_millis(pods), cpu_millis(n.status.allocatable["cpu"])
+            msg = (f"node {n.metadata.name} ({AIRFLOW_NODES}): CPU requested {used}m of "
+                   f"{alloc}m allocatable")
+            rows.append(msg)
+            evidence.append(ctx.evidence("k8s", msg, command=f"kubectl describe node "
+                                                             f"{n.metadata.name}"))
+        return rows
