@@ -1,3 +1,5 @@
+from contextlib import asynccontextmanager
+
 import pytest
 import pytest_asyncio
 from test_dag_watch import NOW, Ctx, ti
@@ -75,21 +77,93 @@ async def test_reserved_ai_attempt_does_not_call_model_again(ctx, tmp_path):
     assert "## Context" in text
 
 
-async def test_dag_alert_job_survives_queue_failure(pg_store):
+async def test_dag_alert_publish_failure_retries_saved_intent(pg_store):
     ctx = Ctx(pg_store, [ti("a", "queued", queued=5), ti("b", "queued", queued=6),
                          ti("c", "queued", queued=7)])
     watch = WatchDags(ctx)
-
-    def fail_put(event_id, event):
-        raise RuntimeError("queue interrupted")
-
-    ctx.queue.put = fail_put
     await watch.on_tick(TickEvent(at=NOW))
     [job] = await ctx.jobs.claim("test", 1)
-    with pytest.raises(RuntimeError, match="queue interrupted"):
+    attempted = []
+
+    async def fail_publish(topic, key, envelope):
+        attempted.append((topic, key, envelope))
+        raise RuntimeError("broker unavailable")
+
+    publish = ctx.bus.publish
+    ctx.bus.publish = fail_publish
+    with pytest.raises(RuntimeError, match="broker unavailable"):
         await watch.run_tick(job)
-    [triage] = await pg_store._exec("SELECT * FROM jobs WHERE kind='triage'")
-    assert triage["payload"]["alert"]["name"] == "DagCapacityOrSharedFailure"
-    assert triage["unique_key"] == f"triage:{triage['payload']['event_id']}"
-    [tick] = await pg_store._exec("SELECT * FROM jobs WHERE kind='dag_watch_tick'")
-    assert tick["status"] == "queued" and tick["payload"]["last_at"] == NOW.isoformat()
+
+    [tick] = await pg_store._exec("SELECT * FROM jobs WHERE unique_key='dag_watch_tick'")
+    pending = tick["payload"]["pending_alerts"]
+    assert pending[0]["envelope"]["id"] == attempted[0][2].id
+    assert await pg_store.dag_alerts_active() == []
+
+    await ctx.jobs.retry(job, "test", "RuntimeError")
+    await pg_store._exec("UPDATE jobs SET due_at=now()-interval '1 second' WHERE id=%s",
+                         (job["id"],))
+    [retry] = await ctx.jobs.claim("test", 1)
+    calls = []
+
+    async def detector_must_not_rerun(*args, **kwargs):
+        calls.append(True)
+        raise AssertionError("pending alert retry reran detectors")
+
+    ctx.connectors["airflow"].task_instances = detector_must_not_rerun
+    ctx.bus.publish = publish
+    await watch.run_tick(retry)
+
+    assert calls == []
+    [event] = [record[2] for record in ctx.bus.records]
+    assert event.id == pending[0]["envelope"]["id"]
+    assert len(await pg_store.dag_alerts_active()) == 1
+    [tick] = await pg_store._exec("SELECT * FROM jobs WHERE unique_key='dag_watch_tick'")
+    assert tick["status"] == "queued" and tick["payload"] == {"last_at": NOW.isoformat()}
+
+
+async def test_dag_alert_ack_crash_replays_same_id_before_state_apply(pg_store):
+    ctx = Ctx(pg_store, [ti("a", "queued", queued=5), ti("b", "queued", queued=6),
+                         ti("c", "queued", queued=7)])
+    watch = WatchDags(ctx)
+    await watch.on_tick(TickEvent(at=NOW))
+    [job] = await ctx.jobs.claim("test", 1)
+    transaction = ctx.jobs.transaction
+    calls = 0
+
+    @asynccontextmanager
+    async def lose_final_transaction(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            yield None
+        else:
+            async with transaction(*args, **kwargs) as tx:
+                yield tx
+
+    ctx.jobs.transaction = lose_final_transaction
+    await watch.run_tick(job)
+    ctx.jobs.transaction = transaction
+    assert len(ctx.bus.records) == 1
+    assert await pg_store.dag_alerts_active() == []
+    [tick] = await pg_store._exec("SELECT * FROM jobs WHERE id=%s", (job["id"],))
+    pending = tick["payload"]["pending_alerts"]
+    assert pending[0]["envelope"]["id"] == ctx.bus.records[0][2].id
+
+    await pg_store._exec("UPDATE jobs SET lease_until=now()-interval '1 second' WHERE id=%s",
+                         (job["id"],))
+    [retry] = await ctx.jobs.claim("test", 1)
+    detector_calls = []
+
+    async def detector_must_not_rerun(*args, **kwargs):
+        detector_calls.append(True)
+        raise AssertionError("pending alert recovery reran detectors")
+
+    ctx.connectors["airflow"].task_instances = detector_must_not_rerun
+    await watch.run_tick(retry)
+
+    assert detector_calls == []
+    assert [record[2].id for record in ctx.bus.records] == [
+        pending[0]["envelope"]["id"], pending[0]["envelope"]["id"]]
+    assert len(await pg_store.dag_alerts_active()) == 1
+    [tick] = await pg_store._exec("SELECT * FROM jobs WHERE id=%s", (job["id"],))
+    assert tick["status"] == "queued" and tick["payload"] == {"last_at": NOW.isoformat()}

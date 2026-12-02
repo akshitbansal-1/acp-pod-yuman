@@ -162,6 +162,8 @@ Tasks:
 7. Repoint webhooks: ArgoCD notifications `service.webhook.ops-copilot` URL -> `http://ops-capture.ops:8080` (`local/values/argocd.yaml`), Alertmanager receiver URL -> `http://ops-capture.ops:8080/hooks/alertmanager` (`local/values/kube-prometheus-stack.yaml`); `helmfile --kube-context kind-ops-lab sync` for those two releases.
 8. Make: `ops-up` builds the image once and applies migrate, capture, worker; `ops-reload` restarts capture and worker; `ui` forwards capture :8082 and keeps :8080 on the worker until P5.
    Update `local/scenarios/run.py` to post webhook fixtures to :8082.
+   Use fresh version labels for scenario deployments (user-approved P3 clarification); retain the
+   architecture's 1800-second dedup rule and compare baseline verdicts/checks rather than literal v2 labels.
 
 Tests (new): envelope id determinism per plugin (fixtures in `tests/fixtures/payloads/`), webhook 503 when the bus fails, consumer idempotency (same envelope twice -> one run), cross-source dedup window, supersede ordering with `MemoryBus`, DLQ on a poison message.
 Integration test (`make test-int`, needs `docker`): one Redpanda container, publish -> consume -> DB row; marked so `make ops-test` skips it.

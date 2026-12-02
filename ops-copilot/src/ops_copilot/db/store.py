@@ -44,15 +44,16 @@ class Store:
                           limit: int = 50):
         q, args = "SELECT id, service, envelope FROM events WHERE 1=1", []
         if kind:
-            q += " AND type=%s"
-            args.append(kind)
+            q += " AND (type=%s OR type=%s)"
+            args.extend((kind, f"ops.{kind}.v1"))
         if service:
             q += " AND service=%s"
             args.append(service)
         q += " ORDER BY seq DESC LIMIT %s"
         args.append(limit)
         rows = await self._exec(q, tuple(args))
-        return [{"id": r["id"], "service": r["service"], **r["envelope"]} for r in rows]
+        return [{**r["envelope"].get("data", r["envelope"]),
+                 "id": r["id"], "service": r["service"]} for r in rows]
 
     async def recent_deploys(self, hours: int = 6) -> list[dict]:
         cutoff = datetime.now(UTC) - timedelta(hours=hours)
@@ -60,7 +61,7 @@ class Store:
             "SELECT e.envelope FROM changes c JOIN events e ON c.event_id=e.id "
             "WHERE c.kind='deploy' AND c.at >= %s ORDER BY c.at DESC", (cutoff,),
         )
-        return [r["envelope"] for r in rows]
+        return [r["envelope"].get("data", r["envelope"]) for r in rows]
 
     async def create_run(self, playbook: str, service: str | None, status: str = "running",
                          data: dict | None = None, trigger_event_id: str | None = None,

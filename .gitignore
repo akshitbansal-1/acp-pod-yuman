@@ -1,4 +1,23 @@
 .env
+.env.*
+!.env.example
+# Credentials and machine-local authentication
+.git-credentials
+.netrc
+.npmrc
+.secrets/
+.aws/
+.kube/
+credentials
+credentials*.json
+application_default_credentials.json
+*service-account*.json
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
 local/out/*
 !local/out/.gitkeep
 local/kind.yaml

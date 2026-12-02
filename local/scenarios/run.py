@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
 OPS, PROM = "http://localhost:8080", "http://localhost:9090"
@@ -65,6 +66,10 @@ def reset() -> None:
     wait_for(both_tracks_have_traffic, 300, 10, "traffic on both tracks")
 
 
+def fresh_version() -> str:
+    return f"v{uuid4().hex[:16]}"
+
+
 def deploy(version: str, fault: str) -> datetime:
     t0 = datetime.now(UTC)
     sh("local/scripts/deploy_pilot.sh", version, fault)
@@ -98,8 +103,9 @@ def incident_for(run_id: str) -> dict | None:
 
 def expect_fail(fault: str, signal: str, timeout: float):
     def scenario(res: dict):
-        since = deploy("v2", fault)
-        run = wait_run_done("v2", since, timeout)
+        version = fresh_version()
+        since = deploy(version, fault)
+        run = wait_run_done(version, since, timeout)
         res["run"] = run["id"]
         ok = run["status"] == "fail" and signal in run["data"].get("failing_signals", [])
         verdict_file = OUT / "deploys" / SERVICE / f"{run['id']}.md"
@@ -110,8 +116,9 @@ def expect_fail(fault: str, signal: str, timeout: float):
 
 
 def s1(res: dict):
-    since = deploy("v2", "none")
-    run = wait_run_done("v2", since, 15 * 60)
+    version = fresh_version()
+    since = deploy(version, "none")
+    run = wait_run_done(version, since, 15 * 60)
     res["run"] = run["id"]
     res["notes"] = f"status={run['status']} rounds={[r['status'] for r in run['data']['rounds']]}"
     return run["status"] == "pass"
@@ -119,8 +126,9 @@ def s1(res: dict):
 
 def s4(res: dict):
     """Logs-only regression: metrics unchanged, new ERROR template on the pilot."""
-    since = deploy("v2", "newlog")
-    run = wait_run_done("v2", since, 10 * 60)
+    version = fresh_version()
+    since = deploy(version, "newlog")
+    run = wait_run_done(version, since, 10 * 60)
     res["run"] = run["id"]
     results = [x for r in run["data"]["rounds"] for x in r["results"]]
     pvm = [x["status"] for x in results if x["check"] == "pilot_vs_master"]
@@ -136,11 +144,12 @@ def open_incidents(name: str) -> list[dict]:
 
 
 def s5(res: dict):
-    """Crash fault: restarts alert -> incident whose triage note lists the v2 pilot deploy as a
+    """Crash fault: restarts alert -> incident whose triage note lists the pilot deploy as a
     recent change and whose AI note cites it."""
     wait_for(lambda: not open_incidents("AdserverPodRestarting"), 600, 15,
              "previous AdserverPodRestarting incident to resolve")
-    t0 = deploy("v2", "crash").strftime("%Y-%m-%dT%H:%M:%SZ")
+    version = fresh_version()
+    t0 = deploy(version, "crash").strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def incident():
         for i in open_incidents("AdserverPodRestarting"):
@@ -154,10 +163,12 @@ def s5(res: dict):
     text = path.read_text()
     triage, ai = text.split("## AI investigation", 1)
     recent = triage.split("### recent_changes", 1)[-1].split("###", 1)[0]
-    cites = [ln for ln in ai.splitlines() if "pilot v2" in ln and ln.startswith("- **ev")]
-    res["notes"] = (f"incident={inc['id']} recent_changes_lists_v2={'pilot v2' in recent} "
+    deploy_text = f"pilot {version}"
+    cites = [ln for ln in ai.splitlines() if deploy_text in ln and ln.startswith("- **ev")]
+    res["notes"] = (f"incident={inc['id']} version={version} "
+                    f"recent_changes_lists_deploy={deploy_text in recent} "
                     f"ai_cites_deploy={bool(cites)}")
-    return "pilot v2" in recent and bool(cites)
+    return deploy_text in recent and bool(cites)
 
 
 def s6(res: dict):
@@ -196,8 +207,8 @@ def s6(res: dict):
 def s8(res: dict):
     bad, runs = [], []
     try:
-        for i in range(5):
-            version = f"v{i + 2}"
+        for _ in range(5):
+            version = fresh_version()
             since = deploy(version, "none")
             wait_for(lambda: find_run(version, since), 300, 5, "run to start")
             time.sleep(150)
@@ -218,10 +229,11 @@ def s8(res: dict):
 
 
 def s9(res: dict):
-    since = deploy("v2", "latency")
+    version = fresh_version()
+    since = deploy(version, "latency")
 
     def first_round():
-        run = find_run("v2", since)
+        run = find_run(version, since)
         if run and run["status"] in ("pending", "running") and len(run["data"]["rounds"]) == 1:
             return run
         return None
@@ -247,10 +259,11 @@ def s9(res: dict):
 def s10(res: dict):
     """Run with only the lab initial-delay override removed before starting S10."""
     delay = 30
+    version = fresh_version()
     since = datetime.now(UTC)
     try:
-        revision = sh("bash", "local/scripts/set_profile.sh", str(delay), "v2", "latency").strip()
-        run = wait_for(lambda: find_run("v2", since), 5 * 60, 2, "profile-revision run")
+        revision = sh("bash", "local/scripts/set_profile.sh", str(delay), version, "latency").strip()
+        run = wait_for(lambda: find_run(version, since), 5 * 60, 2, "profile-revision run")
         rid = run["id"]
         res["run"] = rid
         ref = run.get("profile_ref") or {}
@@ -262,7 +275,7 @@ def s10(res: dict):
             res["notes"] = (f"profile_ref={ref} expected_ref={revision} "
                             f"due_delay={actual_delay}s snapshot_delay={snapshot_delay}s")
             return False
-        run = wait_run_done("v2", since, 8 * 60)
+        run = wait_run_done(version, since, 8 * 60)
         rounds = run["data"].get("rounds", [])
         first_at = datetime.fromisoformat(rounds[0]["at"]) if rounds else None
         res["notes"] = (f"profile_ref={revision} delay={actual_delay:.0f}s due={due.isoformat()} "
@@ -273,13 +286,13 @@ def s10(res: dict):
 
 
 SCENARIOS = {
-    "S1": ("deploy-pilot v2 FAULT=none -> run ends pass", s1),
-    "S2": ("deploy-pilot v2 FAULT=latency -> fail on p99_latency, verdict + incident",
+    "S1": ("deploy-pilot FAULT=none -> run ends pass", s1),
+    "S2": ("deploy-pilot FAULT=latency -> fail on p99_latency, verdict + incident",
            expect_fail("latency", "p99_latency", 8 * 60)),
-    "S3": ("deploy-pilot v2 FAULT=nobid -> fail on bid_rate",
+    "S3": ("deploy-pilot FAULT=nobid -> fail on bid_rate",
            expect_fail("nobid", "bid_rate", 8 * 60)),
-    "S4": ("deploy-pilot v2 FAULT=newlog -> metrics pass, new_error_logs fails, run fail", s4),
-    "S5": ("deploy-pilot v2 FAULT=crash -> restarts incident, triage lists the deploy, AI note "
+    "S4": ("deploy-pilot FAULT=newlog -> metrics pass, new_error_logs fails, run fail", s4),
+    "S5": ("deploy-pilot FAULT=crash -> restarts incident, triage lists the deploy, AI note "
            "cites it", s5),
     "S6": ("nodepool_full -> one DagCapacityOrSharedFailure incident (FailedScheduling, "
            "airflow-workers); tasks run again after nodepool_free", s6),

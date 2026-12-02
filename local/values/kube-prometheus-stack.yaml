@@ -9,7 +9,11 @@ kubeControllerManager: {enabled: false}
 kubeScheduler: {enabled: false}
 kubeProxy: {enabled: false}
 grafana:
+  replicas: 0
   nodeSelector: {pool: apps}
+# Keep the approved P2/P3 exporter pause in Helm values to avoid field ownership conflicts.
+prometheus-node-exporter:
+  nodeSelector: {kubernetes.io/os: linux, ops-p2-paused: "true"}
 prometheusOperator:
   nodeSelector: {pool: apps}
 kube-state-metrics:
@@ -28,5 +32,5 @@ alertmanager:
       - name: "null"
       - name: ops-copilot
         webhook_configs:
-          - url: http://ops-copilot.ops:8080/hooks/alertmanager
+          - url: http://ops-capture.ops:8080/hooks/alertmanager
             send_resolved: true

@@ -1,0 +1,26 @@
+# https://docs.redpanda.com/streaming/current/reference/rpk/rpk-topic/rpk-topic-create/
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ops-topics
+  namespace: ops
+spec:
+  backoffLimit: 6
+  template:
+    spec:
+      restartPolicy: OnFailure
+      nodeSelector:
+        pool: apps
+      containers:
+        - name: topics
+          image: redpandadata/redpanda:v26.3.1
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              rpk topic create ops.changes ops.alerts --if-not-exists \
+                --partitions 3 --replicas 1 --topic-config retention.ms=604800000 \
+                -X brokers=redpanda.ops:9092
+              rpk topic create ops.dlq --if-not-exists \
+                --partitions 1 --replicas 1 --topic-config retention.ms=604800000 \
+                -X brokers=redpanda.ops:9092
+              rpk topic list -X brokers=redpanda.ops:9092

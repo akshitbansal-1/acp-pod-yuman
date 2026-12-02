@@ -54,7 +54,7 @@ class DeployVerify:
         profile_ref, errors = None, []
         if self.ctx.profiles is not None:
             svc, profile_ref, errors = await self.ctx.profiles.for_deploy(event)
-        async with self.ctx.store.pool.connection() as conn:
+        async with self.ctx.store.connection() as conn:
             store = Store(self.ctx.store.pool, conn)
             await store._exec("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                               ("deploy:" + event.service,))

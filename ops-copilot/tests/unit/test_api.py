@@ -6,6 +6,8 @@ import pytest_asyncio
 from conftest import payload, read_jsonl
 from httpx import ASGITransport, AsyncClient
 
+from ops_copilot.bus.memory import MemoryBus
+from ops_copilot.capture.app import create_app as create_capture_app
 from ops_copilot.main import create_app
 from ops_copilot.settings import Settings
 
@@ -16,10 +18,16 @@ async def client(config_dir, database_url, monkeypatch):
     monkeypatch.setenv("OPS_CONFIG_DIR", str(config_dir))
     settings = Settings(database_url=database_url, config_dir=str(config_dir),
                         local=True, dev=True, tick_s=3600)
-    app = create_app(settings)
-    async with app.router.lifespan_context(app):
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+    bus = MemoryBus()
+    app = create_app(settings, bus=bus)
+    capture = create_capture_app(settings, bus=bus)
+    async with app.router.lifespan_context(app), capture.router.lifespan_context(capture):
+        async with (
+            AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c,
+            AsyncClient(transport=ASGITransport(app=capture), base_url="http://capture") as hooks,
+        ):
             c.app = app
+            c.hooks = hooks
             yield c
 
 
@@ -36,9 +44,16 @@ async def wait_for(fn, timeout=3.0):
 
 
 async def post(c, src, rel):
-    r = await c.post(f"/hooks/{src}", content=payload(rel))
+    r = await c.hooks.post(f"/hooks/{src}", content=payload(rel))
     assert r.status_code == 202, r.text
-    return r.json()["event_ids"]
+    ids = r.json()["event_ids"]
+
+    async def consumed():
+        rows = await c.get("/api/events")
+        return set(ids).issubset({e["id"] for e in rows.json()})
+
+    await wait_for(consumed)
+    return ids
 
 
 @pytest.mark.asyncio
@@ -46,7 +61,9 @@ async def test_health_and_unknown_source(client):
     assert (await client.get("/healthz")).json() == {"ok": True}
     assert (await client.get("/readyz")).status_code == 200
     assert (await client.post("/hooks/nope", content=b"{}")).status_code == 404
-    assert (await client.post("/hooks/alertmanager", content=b"garbage")).status_code == 422
+    assert (await client.post("/hooks/alertmanager", content=b"{}")).status_code == 404
+    assert (await client.hooks.post("/hooks/nope", content=b"{}")).status_code == 404
+    assert (await client.hooks.post("/hooks/alertmanager", content=b"garbage")).status_code == 422
 
 
 @pytest.mark.asyncio

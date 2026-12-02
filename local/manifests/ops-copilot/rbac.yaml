@@ -2,6 +2,24 @@ apiVersion: v1
 kind: ServiceAccount
 metadata: {name: ops-copilot, namespace: ops}
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: ops-capture, namespace: ops}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: ops-capture-readonly}
+rules:
+  - apiGroups: [apps]
+    resources: [deployments, replicasets]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: ops-capture-readonly}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ops-capture-readonly}
+subjects: [{kind: ServiceAccount, name: ops-capture, namespace: ops}]
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: {name: ops-copilot-readonly}

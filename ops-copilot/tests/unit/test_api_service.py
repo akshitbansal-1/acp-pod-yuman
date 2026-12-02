@@ -194,6 +194,31 @@ async def test_notifications_and_events(api):
 
 
 @pytest.mark.asyncio
+async def test_events_include_capture_envelopes_and_legacy_rows(api):
+    legacy = {"kind": "deploy", "version": "v1", "id": "wrong", "service": "wrong"}
+    captured = {
+        "id": "envelope-id", "type": "ops.deploy.v1",
+        "data": {"kind": "deploy", "version": "v2", "id": "wrong", "service": "wrong"},
+    }
+    for event_id, kind, service, body in (
+        ("old", "deploy", "dummy-adserver", legacy),
+        ("new", "ops.deploy.v1", "dummy-adserver", captured),
+        ("other", "ops.deploy.v1", "another-service", captured),
+        ("alert", "ops.alert.v1", "dummy-adserver", {"data": {"kind": "alert"}}),
+    ):
+        await api.db("INSERT INTO events(id,type,source,service,time,envelope) "
+                     "VALUES(%s,%s,'capture',%s,%s,%s)",
+                     (event_id, kind, service, T0, Jsonb(body)))
+    url = "/api/events?kind=deploy&service=dummy-adserver"
+    page = (await api.get(url + "&limit=1")).json()
+    assert page == [{"kind": "deploy", "version": "v2", "id": "new",
+                     "service": "dummy-adserver"}]
+    page = (await api.get(url + "&before=new")).json()
+    assert page == [{"kind": "deploy", "version": "v1", "id": "old",
+                     "service": "dummy-adserver"}]
+
+
+@pytest.mark.asyncio
 async def test_system(api):
     await api.db("INSERT INTO jobs(id,kind,due_at) VALUES('j1','verify_round',"
                  "now() - interval '1 minute'),('j2','verify_round',now() + interval '1 hour')")

@@ -13,6 +13,7 @@ dependencies = [
   "anthropic>=2.3.0",
   "psycopg[binary]>=3.2",
   "psycopg-pool>=3.3.3",
+  "aiokafka>=0.15.0",
 ]
 
 [dependency-groups]
@@ -28,6 +29,7 @@ packages = ["src/ops_copilot"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = ["integration: Docker Redpanda and test Postgres integration checks"]
 
 [tool.ruff]
 line-length = 100

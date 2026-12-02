@@ -8,7 +8,7 @@ from psycopg.types.json import Jsonb
 
 from ..checks import dag_checks
 from ..db.jobs import Jobs
-from ..models import AlertEvent, TickEvent
+from ..models import AlertEvent, Envelope, TickEvent, deterministic_id
 
 log = logging.getLogger(__name__)
 NAMES = {"stuck": "DagTaskStuck", "slow": "DagTaskSlow", "failed": "DagTaskFailed"}
@@ -58,8 +58,7 @@ def build_alerts(anomalies: list[dag_checks.Anomaly], cfg: dict, now: datetime) 
 
 
 class WatchDags:
-    """On every tick: run the stuck/slow/failed detectors, turn anomalies into AlertEvents on
-    the same queue as external alerts, and resolve stuck/slow alerts that cleared."""
+    """Run DAG detectors, publish alerts, and resolve cleared stuck/slow alerts."""
 
     def __init__(self, ctx):
         self.ctx = ctx
@@ -69,56 +68,96 @@ class WatchDags:
         await self.ctx.store._exec(
             "UPDATE jobs SET due_at=now(),payload=jsonb_set(payload,'{at}',%s) "
             "WHERE unique_key='dag_watch_tick' AND status='queued'",
-            (Jsonb(tick.at.isoformat()),))  # Airflow down: no alerts, no resolves
+            (Jsonb(tick.at.isoformat()),))
 
     async def run_tick(self, job: dict) -> None:
-        af = self.ctx.connectors.get("airflow")
         cfg = self.ctx.config.dag_watch
         payload = job["payload"]
-        now = datetime.fromisoformat(payload["at"]) if "at" in payload else datetime.now(UTC)
-        since = (datetime.fromisoformat(payload["last_at"]) if payload.get("last_at") else
-                 now - timedelta(seconds=self.ctx.settings.tick_s))
-        anomalies = None
-        if af is not None:
-            try:
-                found = await asyncio.gather(
-                    dag_checks.stuck(af, now, cfg["stuck_min"] * 60),
-                    dag_checks.slow(af, now, cfg["slow_min"] * 60, cfg["slow_factor"]),
-                    dag_checks.failed(af, since - timedelta(seconds=5)))
-                anomalies = [x for f in found for x in f]
-            except Exception as exc:
-                log.warning("watch_dags tick failed: %s", type(exc).__name__)
-        emitted = []
+        pending = payload.get("pending_alerts")
+        if pending:
+            intents = pending
+            last_at = payload["pending_last_at"]
+            async with self.ctx.jobs.transaction(job, self.ctx.settings.worker_id) as tx:
+                if tx is None:
+                    return
+        else:
+            af = self.ctx.connectors.get("airflow")
+            now = datetime.fromisoformat(payload["at"]) if "at" in payload else datetime.now(UTC)
+            since = (datetime.fromisoformat(payload["last_at"]) if payload.get("last_at") else
+                     now - timedelta(seconds=self.ctx.settings.tick_s))
+            anomalies = None
+            if af is not None:
+                try:
+                    found = await asyncio.gather(
+                        dag_checks.stuck(af, now, cfg["stuck_min"] * 60),
+                        dag_checks.slow(af, now, cfg["slow_min"] * 60, cfg["slow_factor"]),
+                        dag_checks.failed(af, since - timedelta(seconds=5)))
+                    anomalies = [x for f in found for x in f]
+                except Exception as exc:
+                    log.warning("watch_dags tick failed: %s", type(exc).__name__)
+            intents = []
+            next_payload = {key: value for key, value in payload.items() if key == "last_at"}
+            async with self.ctx.jobs.transaction(job, self.ctx.settings.worker_id) as tx:
+                if tx is None:
+                    return
+                if anomalies is not None:
+                    current = {a.fingerprint: a for a in build_alerts(anomalies, cfg, now)}
+                    active = await tx.dag_alerts_active()
+                    dedup = timedelta(minutes=cfg["dedup_min"])
+                    for fp, alert in current.items():
+                        last = await tx.dag_alert_emitted_at(fp)
+                        if (last and now - last < dedup) or self._covered(alert, active):
+                            continue
+                        intents.append(self._intent(alert, "save", now))
+                    for old in active:
+                        if old.labels["detector"] != "failed" and not self._present(old, anomalies):
+                            resolved = old.model_copy(
+                                update={"status": "resolved", "starts_at": now})
+                            intents.append(self._intent(resolved, "clear", now))
+                    next_payload = {"last_at": now.isoformat()}
+                if not intents:
+                    await Jobs(tx).reschedule(job, self.ctx.settings.tick_s, next_payload)
+                    return
+                last_at = next_payload["last_at"]
+                await tx._exec(
+                    "UPDATE jobs SET payload=%s WHERE id=%s",
+                    (Jsonb({"pending_alerts": intents, "pending_last_at": last_at}), job["id"]),
+                )
+
+        envelopes = []
+        for intent in intents:
+            envelope = Envelope.model_validate(intent["envelope"])
+            async with asyncio.timeout(10):
+                await self.ctx.bus.publish("ops.alerts", envelope.subject, envelope)
+            envelopes.append(envelope)
+
         async with self.ctx.jobs.transaction(job, self.ctx.settings.worker_id) as tx:
             if tx is None:
                 return
-            next_payload = {key: value for key, value in payload.items() if key == "last_at"}
-            if anomalies is not None:
-                current = {a.fingerprint: a for a in build_alerts(anomalies, cfg, now)}
-                active = await tx.dag_alerts_active()
-                dedup = timedelta(minutes=cfg["dedup_min"])
-                for fp, alert in current.items():
-                    last = await tx.dag_alert_emitted_at(fp)
-                    if (last and now - last < dedup) or self._covered(alert, active):
-                        continue
-                    await tx.dag_alert_save(alert, now)
-                    emitted.append((await tx.save_event(alert), alert))
-                for old in active:
-                    if old.labels["detector"] != "failed" and not self._present(old, anomalies):
-                        await tx.dag_alert_clear(old.fingerprint)
-                        resolved = old.model_copy(update={"status": "resolved", "starts_at": now})
-                        emitted.append((await tx.save_event(resolved), resolved))
-                next_payload = {"last_at": now.isoformat()}
-            # P1 retains queue intake; durable triage work closes the commit-to-queue crash gap.
-            for event_id, alert in emitted:
-                if alert.name not in self.ctx.config.ignore_alerts:
-                    await Jobs(tx).enqueue(
-                        "triage", payload={"alert": alert.model_dump(mode="json", exclude={"raw"}),
-                                           "event_id": event_id}, unique_key=f"triage:{event_id}")
-            await Jobs(tx).reschedule(job, self.ctx.settings.tick_s, next_payload)
-        for event_id, alert in emitted:
-            self.ctx.queue.put(event_id, alert)
-            log.info("watch_dags: %s %s", alert.name, alert.labels)
+            for intent, envelope in zip(intents, envelopes, strict=True):
+                alert = AlertEvent.model_validate(envelope.data)
+                if intent["action"] == "save":
+                    await tx.dag_alert_save(alert, datetime.fromisoformat(intent["saved_at"]))
+                else:
+                    await tx.dag_alert_clear(alert.fingerprint)
+            await Jobs(tx).reschedule(job, self.ctx.settings.tick_s, {"last_at": last_at})
+
+        for envelope in envelopes:
+            log.info("watch_dags: %s %s", envelope.data["name"], envelope.data["labels"])
+
+    @staticmethod
+    def _intent(alert: AlertEvent, action: str, at: datetime) -> dict:
+        envelope = Envelope(
+            id=deterministic_id(
+                f"dag_watch|{alert.fingerprint}|{alert.status}|{alert.starts_at.isoformat()}"),
+            source="dag_watch", type="ops.alert.v1", subject=alert.fingerprint,
+            time=alert.starts_at, data=alert.model_dump(mode="json", exclude={"raw"}),
+        )
+        return {
+            "action": action,
+            "saved_at": at.isoformat(),
+            "envelope": envelope.model_dump(mode="json"),
+        }
 
     @staticmethod
     def _present(a: AlertEvent, anomalies: list[dag_checks.Anomaly]) -> bool:

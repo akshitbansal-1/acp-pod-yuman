@@ -1,6 +1,6 @@
 # PROGRESS
 
-Current milestone: **v2 P0-P2 complete. P3 is next. M6 paused (built, S6 not verified; redone in PLAN-V2 P6).**
+Current milestone: **v2 P0-P2 complete. P3 in progress (plan approved). M6 paused (built, S6 not verified; redone in PLAN-V2 P6).**
 Last updated: 2026-12-02. M6 and the v2 design are preserved in the pre-P0 checkpoint commit.
 
 A new session should read, in this order: this file, then `docs/ARCHITECTURE-V2.md` (target design),
@@ -19,15 +19,15 @@ M5 and M6 spec, still the reference for how M5/M6 behave), then `docs/AGENTIC-RO
 - Never commit secrets (`.env` is gitignored). Simplest code that passes. Log deviations here.
 
 ## 1. Locked stack
-The v2 decisions below (2026-12-01) are landing phase by phase. Current runtime is P2: a monolith
-with Postgres state/jobs and in-process intake; Kafka and the process split are still future work.
+The v2 decisions below (2026-12-01) are landing phase by phase. P3 runtime is one capture
+service and two workers, with Redpanda intake and Postgres state/jobs; live acceptance is in progress.
 Colima (profile `ops-lab`, 8 CPU / 10 GB, Mac has 16 GB) + kind `ops-lab` (3 nodes: control-plane,
 worker `pool=apps`, worker `pool=airflow-workers` tainted `dedicated=airflow:NoSchedule`) + Helm via
 helmfile. Gitea (sqlite) holds repos `ops/gitops` and `ops/dags`; ArgoCD watches `ops/gitops`;
 kube-prometheus-stack; Fluent Bit -> OpenSearch (+ Dashboards); Airflow 2.10.x later (chart 1.16.0).
 ops-copilot: Python 3.12 (image; local uv uses 3.13), FastAPI, httpx, pydantic v2, PyYAML,
-jsonpath-ng, kubernetes client, psycopg 3 + psycopg-pool, Postgres 16.16. Intake still uses an asyncio
-queue; checks/playbooks run as Postgres jobs (no Celery/Redis/Kafka). Postgres owns incidents and
+jsonpath-ng, kubernetes client, psycopg 3 + psycopg-pool, Postgres 16.16, aiokafka 0.15.0 and
+Redpanda 26.3.1. Intake uses Kafka; checks/playbooks run as Postgres jobs. Postgres owns incidents and
 notifications; file mirrors are under `local/out/` (pod `/ops-out`). SQLite is no longer used by the app.
 LLM (M5): Claude API, model `claude-sonnet-5-5` at `medium` effort (user decision 2026-11-02; the
 original plan said `claude-opus-5-5`), fake mode for tests.
@@ -63,9 +63,10 @@ Decisions made 2026-12-01 (user), detailed in `docs/ARCHITECTURE-V2.md` section 
 | M4 logs | done: S4 passes, S1-S3 re-pass with logs in the loop |
 | M5 triage + AI investigator | done: S5 passes in fake and anthropic mode, S2 AI note verified, S1-S4 pass |
 | M6 Airflow + DAG watch | paused; detectors previously verified live, S6 and FAULT_report_03 acceptance still open for P6; Airflow at 0 |
-| v2 re-architecture (PLAN-V2 P0 to P6) | P0-P2 complete; P3 is next |
+| v2 re-architecture (PLAN-V2 P0 to P6) | P0-P2 complete; P3 in progress |
 
-Quality: 187 tests, `ruff` clean (unchanged application source gate); P2 live acceptance passed 2026-12-02.
+Quality: P3 source gate 262 tests passed, `ruff` clean; Docker integration 1 passed. P2 live
+acceptance passed 2026-12-02; P3 live acceptance is held for resource pressure (section 14).
 
 ## 3. Resume the environment (after a reboot or a fresh terminal)
 ```
@@ -91,37 +92,42 @@ Never inspect their values. `make test-db-up` starts the separate Docker test DB
 `prereqs colima-up cluster-up platform-up[PROFILE=core|full] seed ui ui-stop down nuke all`
 `adserver-image seed-gitops k6 deploy-pilot[V=,FAULT=] promote reset load[RATE=]`
 `ops-test ops-image ops-config ops-secrets ops-up ops-reload lint-config logs-setup scenario[S=]`
-`db-up test-db-up test-db-check`
+`db-up bus-up test-db-up test-db-check test-int`
 - `make deploy-pilot V=v2 FAULT=latency|errors|nobid|newlog|crash|none` pushes to Gitea; ArgoCD takes
   30 to 90 s to pick it up.
 - `make ops-reload` rebuilds the image (`DOCKER_BUILDKIT=0`), `kind load`s it, re-applies the flattened
-  ConfigMap and restarts the pod. It kills the :8080 port-forward; Postgres runs/jobs survive.
-- `make db-up` applies lab Postgres and waits Ready; `make ops-up` includes it and schema initialization.
+  ConfigMap and restarts capture/workers. Refresh :8080/:8082 port-forwards; Postgres runs/jobs survive.
+- `make db-up` applies lab Postgres and waits Ready; `make bus-up` starts Redpanda and creates topics.
+  `make ops-up` builds once, loads the apps node, runs the schema Job, applies capture and two workers.
+- `make test-int` runs the Docker Redpanda -> test Postgres integration check, skipped by ops-test.
 - `make test-db-up` starts/reuses the loopback-only Docker test DB. `make ops-test` first runs
   `test-db-check` and prints a helpful prerequisite message when unavailable.
 - `make scenario S=S2` or `python3 local/scenarios/run.py S1 S2 ...`; report in `local/out/scenario-report.md`.
 - `make lint-config` runs every resolved signal query against Prometheus (also runs at pod startup).
 
-## 5. How it works today (P2 complete; `ops-copilot/src/ops_copilot/`)
+## 5. How it works today (P3 runtime; `ops-copilot/src/ops_copilot/`)
 
-One FastAPI pod still owns webhook intake and the read API. Sources, configuration, checks and
-read-only connectors retain their v1 behavior; long-running work and state now live in Postgres.
+Capture owns webhook intake; workers retain the temporary read API until P5 live integration.
+Checks and read-only connectors retain their behavior; Postgres owns durable work and business state.
 
-- **Intake**: `main.py` parses `POST /hooks/{source}`, saves each Event through async `db/store.py`,
-  and puts it on `EventQueue` (4 intake workers). `router.py` preserves per-service/fingerprint
-  intake order, records deploy changes, and enqueues playbook work. Kafka/capture split is P3.
+- **Intake**: `capture/app.py` parses `POST /hooks/{name}` through capture plugins and publishes
+  deterministic CloudEvents to ops.changes/ops.alerts. 202 waits for all Kafka acknowledgements;
+  503 after 10 seconds without delivery. Capture owns only cursor/status state and heartbeats.
+  Workers consume in per-topic groups, atomically insert events and apply changes/runs/jobs,
+  then commit offsets. Replays skip existing ids; cross-source deploy dedup is 1800 seconds.
+  Poison messages go to ops.dlq. The old queue/router/source adapters are removed.
 - **Database**: `db/pool.py` owns the async psycopg pool; `db/migrate.py` applies numbered SQL once
-  from an initContainer. SQL only initializes the empty POC schema; no SQLite data is imported.
+  from a one-shot Job before deployment. SQL initializes this POC schema; no SQLite data is imported.
   Tables: events, changes, runs, verify_rounds, jobs, incidents, incident_notes, notifications,
-  feedback, llm_usage, dag_alerts and profiles. Capture tables arrive in P3.
+  feedback, llm_usage, dag_alerts, profiles, capture_cursors and capture_status.
   `db/store.py` keeps the previous repository method meanings with async calls; recent_deploys reads
   changes. Internal event/run sequences preserve insertion-order API results.
 - **Jobs**: `db/jobs.py` claims due work with FOR UPDATE SKIP LOCKED; `worker/runner.py` runs up to 4
   handlers, leases 180 s and renews every 30 s. Expired leases are reclaimable. Result transactions
   check owner, attempt, lease and superseded status before writing. Default max attempts 3, retry
   delays 30/120/300 s as the attempt limit permits. Recurring jobs reuse their unique row. Triage
-  claims preserve fingerprint event order, including backoff. `worker/app.py` hosts this inside
-  the monolith; there is no separate worker Deployment yet.
+  claims preserve fingerprint event order, including backoff. Each of two worker replicas runs
+  the runner plus changes/alerts consumers; Kafka handles intake only.
 - **Deploy verification**: `playbooks/deploy_verify.py` creates pending runs and schedules the first
   verify_round at deploy time + warmup. Each round stores results in verify_rounds and data.rounds,
   persists evidence_seq, and atomically schedules the next round or verify_publish. Resolved service
@@ -136,10 +142,10 @@ read-only connectors retain their v1 behavior; long-running work and state now l
   LLM allowance is reserved under the live lease, with one reservation per run; interrupted AI work
   may be skipped rather than called twice. Checks alone determine verdicts.
 - **DAG watch**: WatchDags runs as the recurring dag_watch_tick job; its last successful tick is in
-  the job payload. Existing stuck/slow/failed detectors and grouping rules remain. Alert state,
-  events and triage work commit together before the P1 in-process queue handoff; event-id unique
-  keys prevent duplicate work. /api/dev/tick wakes the recurring row. scheduler.py is removed.
-  Airflow stays stopped for P1; live M6 acceptance remains P6 work.
+  the job payload. Existing stuck/slow/failed detectors and grouping rules remain. Pending alert
+  identities persist before Kafka publishing; retries reuse them without rerunning detectors.
+  After acknowledgement, fenced writes update alert state and reschedule. The alert consumer
+  schedules triage. /api/dev/tick wakes the row. Airflow stays stopped; live M6 acceptance is P6.
 - **Incidents/output**: `db/incidents.py` and `db/notifications.py` are authoritative. File sinks
   only mirror DB records with the same incident.md/incident.json, changes.jsonl and daily notification
   formats. Advisory locks serialize snapshot reads and full renders across workers. Notification
@@ -151,17 +157,68 @@ read-only connectors retain their v1 behavior; long-running work and state now l
   produce error runs while alerts retain the latest valid match block. ResolvedService and all
   existing signal thresholds remain unchanged. Checks run through
   run_check with a 20 s timeout. Connectors remain read-only: prometheus, alertmanager, kubernetes,
-  opensearch, gitea, github and airflow. Source adapters remain argocd, alertmanager, cdevents and generic.
+  opensearch, gitea, github and airflow. Capture plugins are argocd, alertmanager, cdevents and generic.
   Profile sources are gitea_repo and github_repo; profile_sync is a durable 120-second recurring job.
-- **API**: /healthz /readyz /hooks/{source} /api/events /api/runs /api/runs/{id} /api/incidents
-  /api/feedback /api/dev/tick. Required readiness includes database; Airflow failure is intentional
-  during P1. Run and incident fields consumed by the scenario runner are preserved.
+- **API**: worker :8080 retains /healthz /readyz /api/events /api/runs /api/runs/{id}
+  /api/incidents /api/feedback /api/dev/tick. Capture :8082 owns /hooks/{name} and health endpoints.
+  Readiness includes database/Kafka; Airflow failure is intentional. Scenario fields are preserved.
+  P5 API/dashboard code is merged but its deployments and remaining live integration are separate.
 - **Investigator**: LLMClient, FakeLLM, AnthropicLLM, tools and evidence-filtering render remain;
-  OPS_LLM_MODE=fake. No real-model calls in P0/P1. ToolBox shares RunContext's evidence counter.
+  OPS_LLM_MODE=fake. No real-model calls in P0-P3. ToolBox shares RunContext's evidence counter.
 - **Workload**: dummy-adserver retains master 4 + pilot 1, k6 200 rps with noConnectionReuse.
   Local verification stays window 2m, warmup 120 s, interval 60 s, 10 rounds, failure threshold 2.
 
 ## 6. Deviations from the plan (and why)
+- User authorized publishing the whole project checkpoint to
+  https://github.com/akshitbansal-1/acp-pod-yuman on main using that account's Keychain credential.
+  This is a publication checkpoint, not P3 acceptance completion. The application GITHUB_TOKEN
+  remains read-only and is not used for publishing. Credentials, generated runtime files and
+  local output remain excluded; staged files and Git history are scanned before publication.
+- P3 outage acceptance safety stop after S1-S5 passed: VM sampled 82-100 runnable processes,
+  0-1% idle and unavailable Metrics API. Capture POST timed out at 25 s instead of returning
+  a proved 503. Interrupted the probe; broker desired replicas restored to 1, capture/worker/k6
+  scaled to 0, default fake allowance restored and kind paused. Preserve logs and all data.
+  The outage/replay checks remain open; do not call P3 done. No extra VM memory was justified
+  by guest memory evidence. Keep k6 off for the next synthetic outage/replay checks.
+- P3 first S5 attempt opened INC-0018, but fake AI was intentionally skipped: llm_runs_today=10,
+  cap=10 from earlier retained fake runs. User approved a temporary fake-only cap of 30, restored
+  to the default 10 after acceptance. fake_budget.sh guards OPS_LLM_MODE=fake; change it only
+  between scenarios. No real-model calls or history deletion. Evidence p3-budget-limit-evidence.json;
+  retain the failed S5 attempt and retry after the running regression batch finishes.
+- P3 retry: user requested retry after host pressure eased (swap ~15.2 GiB). Kind recovered with
+  73-95% idle samples, node CPU 9%/11%/2%, ~6.1 GiB available. Corrected rollout started exactly
+  one capture/two workers, all Ready/0 restarts. Helm sender sync initially conflicted with the
+  kubectl-owned node-exporter pause selector. Added that identical selector to Helm lab values;
+  retry succeeded, preserving stopped exporters and UIs. ArgoCD and monitoring now target capture.
+  Logs: p3-cutover-retry.log, p3-webhook-sync.log and p3-webhook-sync-retry.log.
+- P3 first live cutover safety stop: after kind recovery (48-49% idle, ~5.7 GiB available), the
+  capture/worker startup reached 104-114 runnable processes and 0-1% idle. Held acceptance and
+  scaled capture/worker/k6 to 0 using p3_safety_stop.sh; no data removed. The first-start recipe
+  redundantly restarted new Deployments, briefly producing 2 capture + 3 worker pods; removed
+  that restart for first creation/resume from 0. Logs: p3-cutover.log and p3-safety-stop.log.
+  Requested the user close memory-heavy apps before a retry; host swap was already ~20 GiB, while
+  guest available RAM was several GiB, so adding guest RAM is not supported by this evidence.
+- P3 worker gate safety stop: after Redpanda startup had headroom, concurrent full tests and the
+  lab again caused Metrics API unavailability and VM samples of 38-99 runnable processes,
+  98-99% CPU busy. Host swap was 20.4 GiB while VM available memory remained ~4.5 GiB.
+  Paused kind via the already approved kind_build_window.sh; keep test Postgres running and
+  restore kind before acceptance. No scenario was running; no thresholds or retained data changed.
+- P3 preserves the reduced server set during Helm sync: ArgoCD server/ApplicationSet replicas 0,
+  Dex disabled, Grafana replicas 0 in lab values. This implements the user's requirement to start
+  only needed servers; the pinned chart values were checked before editing. prepare_v2 tolerates
+  disabled Dex. Airflow stays at 0. No dashboard/API deployment or real-model run is included.
+- P3 ArgoCD retry review: webhook transport retries network failures and 5xx (defaults: 3 retries,
+  waits 1-5 s), so prolonged broker downtime can still exhaust retries. No retry policy changed;
+  P4's cursor-based rollout watch remains the planned recovery for that gap. Source:
+  https://argo-cd.readthedocs.io/en/latest/operator-manual/notifications/services/webhook/ .
+- User merged parallel P5 work into main as b7ba2a7 while P3 foundation was in progress. Preserve
+  its API/dashboard/eggs changes and tests. P3 retains the documented temporary worker API on 8080;
+  capture uses 8082. P5 live integration remains as listed in section 15; no real-model approval
+  has been given. Re-establish the full Python gate after the merge before further P3 edits.
+- P3 clarifications approved with the plan on 2026-12-02: generic webhook identity uses the plugin
+  instance name plus canonical raw-item JSON (not generated timestamps). Keep the documented
+  service|track|version dedup/window and give scenario deployments fresh version labels; adapt
+  assertions to the deployed version while preserving baseline verdicts. Architecture/plan updated.
 - Host resource evidence after the repeated P2 safety stop: vm.swapusage reports 23848.81 MiB used
   out of 24576 MiB, only 727.19 MiB free; host free pages ~59 MiB. This makes host memory pressure
   a likely contributor, not a proven application defect. The user closed applications; host swap
@@ -296,7 +353,6 @@ read-only connectors retain their v1 behavior; long-running work and state now l
   Poisson sigma above master's expected count (otherwise small-count noise fails clean deploys).
 - `IncidentPlatform` gained `find_open()` and `list_incidents()`. `adapters.yaml` gained `out_dir`.
 - `make platform-up PROFILE=full` excludes airflow (`name!=airflow`) until M6.
-- ops-copilot Deployment uses strategy `Recreate` (SQLite on an RWO PVC).
 
 - M5 API parameters re-checked for `claude-sonnet-5-5` against the `claude-api` skill (SDK
   `anthropic` 2.3.0): `thinking` is NOT sent (adaptive is the default; `disabled` and `budget_tokens` are
@@ -509,8 +565,8 @@ does not import v1 data; old SQLite PVC/data and both v1 output archives are ret
 
 ## 13. P2 service-owned profiles (complete, 2026-12-02)
 
-All Done when evidence: local/out/p2-acceptance.md. P2 checkpoint requested by the user
-on 2026-12-02; no P3 implementation is included in this checkpoint.
+All Done when evidence: local/out/p2-acceptance.md. User requested the P2 checkpoint;
+committed as 805a0d3 (`feat: load service-owned profiles from Git`). P3 work was excluded.
 
 - [x] Strict models, archetype conversion and resolution; existing resolved data identical to P1.
 - [x] Read-only Gitea/GitHub sources, official API citations and credential-safety tests.
@@ -558,6 +614,80 @@ Resume: make colima-up; bash local/scripts/prepare_v2.sh; make db-up; make ui. K
 Airflow/UIs off and the approved monitoring reduction until P3 needs its operator. Check host
 memory pressure and node resources first. Tests: make test-db-up then make ops-test; use the
 approved kind pause/build window if needed. No retained lab data was deleted.
+
+## 14. P3 event bus and capture split (in progress; outage/replay acceptance held)
+
+S1-S5 regression passed on the P3 image in fake mode; see p3-baseline-comparison.md.
+S1 e1a24df8220d: ten pass rounds. S2 adea5c61aeb9: fail/p99_latency, two rounds;
+both workers claimed verify_round jobs. S3 e6264f233074: fail/bid_rate. S4 1cdb6f8e135c:
+metrics pass/logs fail both rounds. S5 retry INC-0021: both notes cite the actual deployment.
+Reports: p3-s2-report.md, p3-interrupted-report.md (accepted S3/S4 plus retained budget-limited
+S5 attempt), p3-s5-s1-report.md. Raw runs/incident and worker logs retained under local/out.
+
+Outage attempt was stopped for overload: 82-100 runnable processes, 0-1% idle, Metrics API
+unavailable. Direct capture request timed out at 25 s, so the required live 503 is NOT proved.
+No outage/replay pass is claimed. Log p3-bus-outage.log. Synthetic marker is
+p3-outage-bb5ec160dcc4; probe submitted its resolved update during cleanup, but worker intake
+was stopped before resolution could be confirmed. On resume verify this marker resolves.
+
+Current safety state: capture/worker/k6 replicas 0; Redpanda desired replicas 1; kind node
+containers paused (p3-outage-kind-pause.log). Postgres/Redpanda PVC/data preserved. The approved
+temporary fake cap 30 was removed, restoring default 10 (p3-fake-budget-restore.log). P5 API and
+dashboard remain offline; Airflow/UIs/exporters remain off. No scenario is running, no commit/push.
+Image 8082a7fead6ec1d6dd9e05695bd78fe7f7cdf2430ee9a1e5931b9ddd1c7ade71 is already built/loaded.
+
+Resume only after resource pressure is relieved: kind_build_window.sh resume, inspect headroom,
+then make -o ops-image ops-up (no new build). Refresh make ui-stop ui. For outage/replay leave
+k6 at 0; these checks use a synthetic fixture and do not need request load. Verify the previous
+outage marker resolves, then python3 local/scripts/check_bus_outage.py and check_replay.py.
+Do not repeat the accepted S1-S5 unless new source changes or a failure justify it. Default fake
+allowance is exhausted; another AI-dependent scenario needs explicit approval for a temporary
+fake-only override. Outage/replay only require delivery/idempotency, not a new AI note.
+
+- [x] Redpanda manifest/topics, aiokafka dependency, Envelope and bus modules; unit/integration gates.
+- [x] Capture app/plugins/config/heartbeat, migration 003 and read-only RBAC; existing adapters moved.
+- [x] Transactional worker consumers/dedup/DLQ, DAG alert publishing; queue/router/source adapters removed.
+  Pending DAG alerts persist before publish and retry the same ids after failure or a crash.
+  Full worker gate: Ruff clean, 262 passed/1 integration deselected in 116.31 s;
+  make test-int: 1 passed/262 deselected in 6.99 s, including fresh Admin metadata health.
+  Logs: local/out/p3-worker-gate.log and p3-worker-int.log. These are source gates, not live acceptance.
+- [x] Capture + two workers + migrate Job, temporary worker read API, webhook/Make/scenario cutover.
+- [x] Unit and Docker integration source gates; S1-S5 baseline comparison; both-worker claim logs.
+- [ ] Bus outage 503/retry/one incident; first attempt stopped for overload (not accepted).
+- [ ] Replay to start yields no new runs/incidents; helper prepared, not run.
+- [ ] Final usable-VM/no-probe-kill resource gate; held after outage overload.
+- [ ] Present every acceptance evidence; update docs/status/deviations/resume and suggest commit.
+
+User approved this plan and both proposed specification choices; see section 6. P4 is not in scope.
+P2 checkpoint 805a0d3 is committed; current uncommitted changes are P3 only.
+Redpanda pin: redpandadata/redpanda:v26.3.1 (official Docker example/release notes, ARM64 image).
+Sources: https://docs.redpanda.com/labs/docker-compose/single-broker/ and
+https://docs.redpanda.com/streaming/current/reference/releases/redpanda/ . aiokafka 0.15.0 locked.
+P3 baseline: Ruff clean, 187 tests passed in 22.22 s. Foundation gate: Ruff clean, 201 tests
+passed/1 integration deselected in 22.96 s. make test-int: 1 passed/201 deselected in 38.67 s;
+Docker temporary broker cleaned up. Log local/out/p3-foundation-int.log. User then merged P5 as b7ba2a7; combined baseline gate passed (235 tests), followed by
+capture gate (251 tests). Consumer tests passed 9/9; capture/worker API plus consumer gate
+passed 15/15. Ruff clean at each gate. Redpanda is now running with 3/3/1 partitions;
+local/out/p3-bus-up.log records startup and resource check (CPU 6%/23%/1%, memory 11%/35%/1%).
+Image built as
+8082a7fead6ec1d6dd9e05695bd78fe7f7cdf2430ee9a1e5931b9ddd1c7ade71 with kind paused;
+Python 3.12.15 imports capture, worker consumers and P5 API, migration 003 packaged. Build log:
+local/out/p3-image-build.log. Kind restored and image loaded on apps node only. Initial restart
+pressure held deployment; node metrics recovered to CPU 16%/47%/4%, memory 10%/22%/1%.
+Postgres/Redpanda restarts arose from approved kind windows; accepted scenario evidence is above.
+Initial resources: node CPU 5%/7%/1%, memory 12%/29%/1%; VM available RAM 5266 MiB,
+load 2.43/1.22/1.16; host swap 9436 MiB. Keep Airflow/UIs off and fake mode. Restore the
+operator only when Helm/config changes require it. No scenario is running.
+
+Latest source check after the outage safety stop: make ops-test, Ruff clean, 262 passed/
+1 integration deselected in 39.67 s (p3-final-ops-test.log). Integration source gate remains
+1 passed/262 deselected in 6.99 s (p3-worker-int.log). Additional acceptance helper Ruff and
+shell syntax checks pass. All Done when statuses: local/out/p3-acceptance.md; P3 is incomplete.
+
+New P3 env: OPS_KAFKA_BOOTSTRAP, default redpanda.ops:9092, shared by capture/workers.
+New Make targets: bus-up and test-int. ops-up builds one image, migrates, starts capture + two
+workers; ops-reload restarts both roles. Worker API8080 and capture8082 remain temporary P3
+ports; P5 API8083/dashboard8090 are offline targets. All cluster scripts pin kind-ops-lab.
 
 ## 15. P5 API service and dashboard (built in parallel with P3, live checks pending)
 

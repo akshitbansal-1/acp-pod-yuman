@@ -1,5 +1,9 @@
 global:
   nodeSelector: {pool: apps}
+# Only the GitOps controller, repo server, Redis and notifications are needed by P3.
+server: {replicas: 0}
+applicationSet: {replicas: 0}
+dex: {enabled: false}
 configs:
   params:
     server.insecure: true
@@ -8,7 +12,7 @@ configs:
 notifications:
   notifiers:
     service.webhook.ops-copilot: |
-      url: http://ops-copilot.ops:8080
+      url: http://ops-capture.ops:8080
       headers:
         - name: Content-Type
           value: application/json

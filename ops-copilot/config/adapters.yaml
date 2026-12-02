@@ -1,7 +1,3 @@
-sources:
-  - {name: argocd,       type: argocd}          # POST /hooks/argocd
-  - {name: alertmanager, type: alertmanager}    # POST /hooks/alertmanager
-  - {name: cdevents,     type: cdevents}        # POST /hooks/cdevents
 out_dir: /ops-out
 profile_sources:
   - {name: gitops, type: gitea_repo, repo: ops/gitops, paths: ["apps/*/ops-profile.yaml"]}

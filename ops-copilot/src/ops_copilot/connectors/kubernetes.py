@@ -42,6 +42,10 @@ class KubernetesConnector:
         self._init()
         return self._apps.list_namespaced_deployment(namespace, label_selector=label_selector).items
 
+    def list_all_deployments(self, label_selector: str = ""):
+        self._init()
+        return self._apps.list_deployment_for_all_namespaces(label_selector=label_selector).items
+
     async def healthcheck(self) -> tuple[bool, str]:
         try:
             def probe():

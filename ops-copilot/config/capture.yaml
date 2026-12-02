@@ -1,0 +1,5 @@
+plugins:
+  - {name: argocd, type: argocd_webhook}
+  - {name: alertmanager, type: alertmanager_webhook}
+  - {name: cdevents, type: cdevents_webhook}
+kubernetes: {in_cluster: true}

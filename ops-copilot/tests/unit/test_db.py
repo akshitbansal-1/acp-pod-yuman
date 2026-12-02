@@ -10,7 +10,8 @@ from ops_copilot.models import AlertEvent, DeployEvent
 async def test_migrations_idempotent_and_test_schema_empty(pg_store, database_url):
     await migrate(database_url)
     assert await pg_store._exec("SELECT version FROM schema_migrations") == [
-        {"version": "001_init.sql"}, {"version": "002_profiles.sql"}]
+        {"version": "001_init.sql"}, {"version": "002_profiles.sql"},
+        {"version": "003_capture.sql"}]
     assert await pg_store.list_events() == []
     assert await pg_store.list_runs() == []
     tables = await pg_store._exec(
@@ -18,6 +19,7 @@ async def test_migrations_idempotent_and_test_schema_empty(pg_store, database_ur
     assert {r["tablename"] for r in tables} == {
         "schema_migrations", "events", "changes", "runs", "verify_rounds", "jobs", "incidents",
         "incident_notes", "notifications", "feedback", "llm_usage", "dag_alerts", "profiles",
+        "capture_cursors", "capture_status",
     }
 
 

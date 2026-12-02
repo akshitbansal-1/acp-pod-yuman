@@ -1,38 +1,68 @@
 apiVersion: apps/v1
 kind: Deployment
-metadata: {name: ops-copilot, namespace: ops}
+metadata: {name: ops-capture, namespace: ops}
 spec:
   replicas: 1
-  selector: {matchLabels: {app: ops-copilot}}
+  selector: {matchLabels: {app: ops-capture}}
   template:
-    metadata: {labels: {app: ops-copilot}}
+    metadata: {labels: {app: ops-capture}}
     spec:
-      serviceAccountName: ops-copilot
+      serviceAccountName: ops-capture
       nodeSelector: {pool: apps}
-      initContainers:
-        - name: migrate
-          image: ops-copilot:dev
-          imagePullPolicy: IfNotPresent
-          command: [python, -m, ops_copilot.db.migrate]
-          env:
-            - name: OPS_DATABASE_URL
-              valueFrom:
-                secretKeyRef: {name: ops-copilot-secrets, key: OPS_DATABASE_URL}
       containers:
-        - name: ops-copilot
+        - name: capture
           image: ops-copilot:dev
           imagePullPolicy: IfNotPresent
+          command: [uvicorn, "ops_copilot.capture.app:create_app", --factory, --host, "0.0.0.0", --port, "8080"]
           ports: [{name: http, containerPort: 8080}]
           env:
             - {name: OPS_CONFIG_DIR, value: /config}
-            - {name: OPS_LOCAL, value: "1"}
-            - {name: OPS_DEV, value: "1"}
-            - {name: OPS_TICK_S, value: "60"}
+            - {name: OPS_KAFKA_BOOTSTRAP, value: 'redpanda.ops:9092'}
+            - {name: TZ, value: UTC}
+            - name: OPS_DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: ops-copilot-secrets, key: OPS_DATABASE_URL}
+          readinessProbe: {httpGet: {path: /readyz, port: http}, periodSeconds: 5}
+          volumeMounts:
+            - {name: config, mountPath: /config}
+      volumes:
+        - {name: config, configMap: {name: ops-copilot-config}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ops-capture, namespace: ops}
+spec:
+  selector: {app: ops-capture}
+  ports: [{name: http, port: 8080, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ops-worker, namespace: ops}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: ops-worker}}
+  template:
+    metadata: {labels: {app: ops-worker}}
+    spec:
+      serviceAccountName: ops-copilot
+      nodeSelector: {pool: apps}
+      containers:
+        - name: worker
+          image: ops-copilot:dev
+          imagePullPolicy: IfNotPresent
+          command: [python, -m, ops_copilot.worker]
+          ports: [{name: http, containerPort: 8080}]
+          env:
+            - {name: OPS_CONFIG_DIR, value: /config}
+            - {name: OPS_LOCAL, value: '1'}
+            - {name: OPS_DEV, value: '1'}
+            - {name: OPS_TICK_S, value: '60'}
             - {name: OPS_LLM_MODE, value: fake}
+            - {name: OPS_KAFKA_BOOTSTRAP, value: 'redpanda.ops:9092'}
             - name: OPS_WORKER_ID
               valueFrom: {fieldRef: {fieldPath: metadata.name}}
-            - {name: OPS_LEASE_S, value: "180"}
-            - {name: OPS_RUNNER_CONCURRENCY, value: "4"}
+            - {name: OPS_LEASE_S, value: '180'}
+            - {name: OPS_RUNNER_CONCURRENCY, value: '4'}
             - {name: TZ, value: UTC}
           envFrom: [{secretRef: {name: ops-copilot-secrets}}]
           readinessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 5}
@@ -47,5 +77,5 @@ apiVersion: v1
 kind: Service
 metadata: {name: ops-copilot, namespace: ops}
 spec:
-  selector: {app: ops-copilot}
+  selector: {app: ops-worker}
   ports: [{name: http, port: 8080, targetPort: http}]

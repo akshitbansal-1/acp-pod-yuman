@@ -24,10 +24,8 @@ class AppContext:
     config: Config
     store: Store
     connectors: dict[str, Any] = field(default_factory=dict)
-    sources: dict[str, Any] = field(default_factory=dict)
     incidents: Any = None
     notifier: Any = None
-    queue: Any = None
     deploy_verify: Any = None
     triage: Any = None
     watch_dags: Any = None
@@ -35,6 +33,8 @@ class AppContext:
     jobs: Any = None
     runner: Any = None
     profiles: Any = None
+    bus: Any = None
+    consumer_tasks: list = field(default_factory=list)
 
 
 async def build_context(settings: Settings) -> AppContext:
@@ -52,8 +52,6 @@ async def build_context(settings: Settings) -> AppContext:
         ctx.incidents = IncidentStore(ctx.store, registry.INCIDENT_PLATFORMS[ip["type"]](ip))
         ctx.notifier = NotificationStore(ctx.store, registry.NOTIFIERS[nt["type"]](nt))
         ctx.jobs = Jobs(ctx.store)
-        for s in adapters.get("sources", []):
-            ctx.sources[s["name"]] = registry.SOURCES[s["type"]](s, ctx)
         profile_sources = {}
         for cfg in adapters.get("profile_sources", []):
             connector = ctx.connectors.get(cfg["type"].removesuffix("_repo"))

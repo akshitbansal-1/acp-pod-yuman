@@ -81,16 +81,19 @@ class Queries:
 
     async def events(self, kind=None, service=None, before=None, limit: int = 50) -> list[dict]:
         sql, args = "SELECT id, service, envelope FROM events WHERE true", []
-        for clause, value in (("type=%s", kind), ("service=%s", service)):
-            if value is not None:
-                sql += f" AND {clause}"
-                args.append(value)
+        if kind is not None:
+            sql += " AND (type=%s OR type=%s)"
+            args.extend((kind, f"ops.{kind}.v1"))
+        if service is not None:
+            sql += " AND service=%s"
+            args.append(service)
         if before is not None:
             sql += " AND seq < (SELECT seq FROM events WHERE id=%s)"
             args.append(before)
         sql += " ORDER BY seq DESC LIMIT %s"
         rows = await self.q(sql, (*args, limit))
-        return [{"id": r["id"], "service": r["service"], **r["envelope"]} for r in rows]
+        return [{**r["envelope"].get("data", r["envelope"]),
+                 "id": r["id"], "service": r["service"]} for r in rows]
 
     # ---- runs ----------------------------------------------------------------------------
     async def runs(self, playbook=None, service=None, status=None, before=None,

@@ -1,3 +1,4 @@
+import hashlib
 from datetime import datetime
 from typing import Any, Literal
 
@@ -64,3 +65,25 @@ class InvestigationReport(BaseModel):
     hypotheses: list[Hypothesis]
     next_steps: list[str] = []
     unknowns: list[str] = []
+
+
+def deterministic_id(natural_key: str) -> str:
+    return hashlib.sha256(natural_key.encode()).hexdigest()[:32]
+
+
+class Envelope(BaseModel):
+    specversion: Literal["1.0"] = "1.0"
+    id: str
+    source: str
+    type: str
+    subject: str
+    time: datetime
+    datacontenttype: Literal["application/json"] = "application/json"
+    data: dict[str, Any]
+
+    def to_kafka(self) -> bytes:
+        return self.model_dump_json().encode()
+
+    @classmethod
+    def from_kafka(cls, value: bytes) -> "Envelope":
+        return cls.model_validate_json(value)

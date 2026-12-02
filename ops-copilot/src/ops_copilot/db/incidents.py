@@ -94,4 +94,5 @@ class IncidentStore:
             await conn.execute("SELECT pg_advisory_xact_lock(682741902)")
             rows = await Store(self.store.pool, conn)._exec(
                 "SELECT e.envelope FROM changes c JOIN events e ON c.event_id=e.id ORDER BY c.id")
-            await asyncio.to_thread(self.adapter.mirror_changes, [r["envelope"] for r in rows])
+            await asyncio.to_thread(self.adapter.mirror_changes,
+                                    [r["envelope"].get("data", r["envelope"]) for r in rows])

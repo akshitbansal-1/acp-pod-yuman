@@ -1,16 +1,6 @@
 from typing import Protocol
 
-from ..models import AlertEvent, DeployEvent, Event
-
-
-class AdapterError(ValueError):
-    """Payload could not be turned into events (HTTP 422)."""
-
-
-class SourceAdapter(Protocol):
-    name: str
-
-    def parse(self, headers: dict[str, str], body: bytes) -> list[Event]: ...
+from ..models import AlertEvent, DeployEvent
 
 
 class IncidentPlatform(Protocol):

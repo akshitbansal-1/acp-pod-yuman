@@ -15,9 +15,10 @@ Read before working:
 4. `docs/PLAN-REMAINING.md` - original M5 and M6 spec (reference for current behaviour); M7 and M8 are replaced by PLAN-V2.
 5. `docs/AGENTIC-ROADMAP.md` - optional follow-up design (approval channels); nothing of it is built.
 
-P2 is complete, with acceptance evidence in PROGRESS.md section 13.
-The app remains one pod with Postgres jobs; service-owned profiles now come from Git. No later
-service split has started.
+P2 is complete (PROGRESS.md section 13). P3 source/image and S1-S5 regression checks pass.
+Outage/replay acceptance is held after overload: capture/worker/k6 are at 0 and kind is paused.
+Data is preserved and the temporary fake allowance is restored to default 10. Read section 14
+before resuming; Airflow and unused UIs stay off. P5 API/dashboard work was merged separately; its live checks remain open.
 
 ## Hard rules
 
@@ -66,8 +67,10 @@ bash local/scripts/prepare_v2.sh     # P0/P1: run scenario servers only; Airflow
 bash local/scripts/monitoring_window.sh pause # P2: pause unused operator/node exporters
 bash local/scripts/metrics_server_up.sh # install pinned lab Metrics Server; verify top nodes
 make db-up                           # create secrets and start lab Postgres
-make ops-reload                      # rebuild image (DOCKER_BUILDKIT=0), kind load, reapply ConfigMap, restart pod
-make ops-up                          # Postgres, image, config and one ops-copilot deployment
+make bus-up                          # Redpanda and topics (P3)
+make test-int                        # Docker Kafka -> Postgres integration test
+make ops-reload                      # rebuild image, load apps node, config, restart capture/workers
+make ops-up                          # Postgres, Redpanda, image, schema Job, capture + two workers
 make lint-config                     # run every resolved signal query against Prometheus (needs make ui)
 make scenario S=S2                   # acceptance scenario; report in local/out/scenario-report.md
 make deploy-pilot V=v2 FAULT=latency # FAULT: latency|errors|nobid|newlog|crash|none
@@ -88,36 +91,44 @@ stay active during this operator/exporter pause.
 
 ## Architecture (big picture)
 
-P2 is still one FastAPI deployment: `POST /hooks/{source}` (`main.py`) -> source adapter
-`parse()` -> async Postgres event store -> `EventQueue` -> `Router.handle` (`router.py`) ->
-playbook. Postgres owns events, runs, jobs, incidents, notes, notifications and alert state.
+P3 intake: capture `POST /hooks/{name}` -> plugin -> CloudEvents envelope -> Kafka
+(`ops.changes`, `ops.alerts`) -> worker consumer -> transactional event/change/run/job writes.
+Offsets commit after database handling; duplicates are skipped, poison events go to `ops.dlq`.
+Postgres owns events, runs, jobs, incidents, notes, notifications and alert state. The in-process
+queue, router and old source adapters are removed. Live P3 acceptance is still pending.
 `db/store.py` is the async repository; `db/incidents.py` and `db/notifications.py` persist records
 and render idempotent file mirrors. The schema initializes an empty POC database; it does not migrate
 v1 SQLite data. The old SQLite PVC is retained but no longer mounted.
 
-`worker/app.py` configures the runner inside the same pod. Jobs use Postgres `SKIP LOCKED` claims,
+`worker/app.py` configures the runner and Kafka consumers in each worker. Jobs use Postgres `SKIP LOCKED` claims,
 180-second leases renewed every 30 seconds, and three attempts by default. Retry delays are
 30, 120, then 300 seconds when the configured attempt limit permits. A recurring `dag_watch_tick`
 job replaces the scheduler and persists its last tick time;
-`/api/dev/tick` with `OPS_DEV=1` can wake it. Kafka and separate capture/worker/API services remain
-future work. Service-owned profiles are implemented in P2.
+`/api/dev/tick` with `OPS_DEV=1` can wake it. P3 runs one capture and two workers; until P5 live integration, workers retain the read API on
+8080 and capture is forwarded on 8082. P5 API/dashboard remain separate, offline targets.
+Service-owned profiles are implemented in P2.
 
-Pluggability: every external tool is a class chosen by a `type` string in `config/adapters.yaml`, mapped in `registry.py`.
+Pluggability: connectors, profile sources and sinks use `config/adapters.yaml` and `registry.py`;
+capture plugins use `config/capture.yaml` and `capture/registry.py`.
 Adding a tool = one class + one line in `registry.py` + config.
-- Sources (`adapters/sources/`): turn webhook payloads into events (argocd, alertmanager, cdevents, JSONPath-driven `generic`).
+- Capture plugins (`capture/plugins/`): argocd, alertmanager, cdevents and JSONPath-driven generic;
+  acknowledge webhooks only after Kafka acknowledges every event (503 after 10 s without delivery).
+  Capture writes only its cursor/status tables; migration 003 is applied by the one-shot schema Job.
 - Sinks (`adapters/sinks/`): file mirrors for the Postgres incident and notification repositories, under `local/out/` (mounted at `/ops-out` in the pod).
 - Connectors (`connectors/`): read-only clients (prometheus, alertmanager, kubernetes, opensearch, gitea, airflow).
 
 Playbooks (`playbooks/`) are plain Python:
 - `deploy_verify` - durable round, publish and AI jobs; evidence counters persist across rounds and restarts. It writes a verdict and opens an incident on `fail`.
 - `triage_alert` - dedup, open incident, run context checks in parallel, deliver the deterministic note, then enqueue the AI note.
-- `watch_dags` - on each tick, Airflow detectors in `checks/dag_checks.py` produce synthetic `AlertEvent`s that go through the same queue and triage path as external alerts.
+- `watch_dags` - on each tick, Airflow detectors produce synthetic alerts published to `ops.alerts`.
+  Pending envelope identities persist in the recurring job before publishing; retries reuse them.
+  The alert consumer schedules triage just as it does for external alerts.
 
 Checks (`checks/`, registered in `checks/__init__.py`) run via `run_check` with a timeout against a `RunContext` (`checks/base.py`) and return results with evidence ids.
 
 The lab secret supplies `OPS_DATABASE_URL`, generated from local `OPS_POSTGRES_PASSWORD`.
 The deployment sets `OPS_WORKER_ID` from the pod name, `OPS_LEASE_S=180`, and
-`OPS_RUNNER_CONCURRENCY=4`. `OPS_DB_PATH` is no longer used.
+`OPS_RUNNER_CONCURRENCY=4`, and `OPS_KAFKA_BOOTSTRAP=redpanda.ops:9092`. `OPS_DB_PATH` is no longer used.
 
 P2 source config layering: `signals/<file>.yaml` holds PromQL templates with `${var}` (each query
 must return a vector with a `track` label); strict Archetype documents supply defaults. ServiceProfile

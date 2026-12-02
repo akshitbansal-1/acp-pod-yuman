@@ -130,6 +130,7 @@ ops-copilot uses its own `type` names (no dependency on a CDEvents spec version)
 | argocd | `app|revision|finishedAt` |
 | alertmanager | `fingerprint|status|startsAt` |
 | cdevents | the CDEvent's own `context.id` |
+| generic_webhook | plugin instance name plus canonical JSON of the raw item (sorted object keys, compact separators; excludes ingestion-generated timestamps) |
 | k8s_rollout_watch | `deployment uid|generation` |
 | gitea_push | `repo|after sha|path` |
 | gcs_pubsub | `bucket|object|generation` |
@@ -176,6 +177,9 @@ Supersede (same as today): any new deploy of a service marks its open `deploy_ve
 
 Cross-source dedup of deploys: ArgoCD and the K8s watch can both report one rollout.
 The consumer computes `dedup_key = service|track|version`; if a deploy change with that key exists within `dedup_window_s` (default 1800), the new one is stored with `duplicate_of` and starts no run and supersedes nothing.
+Lab acceptance scenarios use a fresh version label for each scenario deployment, so repeated
+tests remain distinct rollouts within this window. Assertions cite that version; baseline verdicts
+and signal/check behavior stay unchanged (user-approved P3 clarification, 2026-12-02).
 
 Evidence ids stay unique across rounds and jobs: the run row keeps `evidence_seq`; a job restores `RunContext._n` from it and writes it back with its result.
 

@@ -1,10 +1,12 @@
 import asyncio
+import hashlib
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace as NS
 
 import httpx
 import respx
 
+from ops_copilot.bus.memory import MemoryBus
 from ops_copilot.checks import dag_checks
 from ops_copilot.checks.base import RunContext
 from ops_copilot.checks.k8s_snapshot import K8sSnapshot, cpu_millis
@@ -129,26 +131,25 @@ class Ctx:
         self.connectors = {"airflow": FakeAirflow(tis)}
         self.config = NS(dag_watch=CFG, ignore_alerts=set())
         self.settings = NS(tick_s=60, worker_id="test")
-        self.queued = []
-        self.queue = NS(put=lambda eid, e: self.queued.append(e))
+        self.bus = MemoryBus()
 
 
 async def tick(w, at):
     await w.on_tick(TickEvent(at=at))
     for _ in range(100):
         claimed = await w.ctx.jobs.claim(w.ctx.settings.worker_id, 10)
-        ran_tick = False
         for job in claimed:
             if job["kind"] == "dag_watch_tick":
                 await w.run_tick(job)
-                ran_tick = True
-            else:
-                # This fixture isolates the watch; triage itself is covered by its job tests.
-                await w.ctx.jobs.mark_done(job, w.ctx.settings.worker_id)
-        if ran_tick:
-            return
+                return
+            await w.ctx.jobs.mark_done(job, w.ctx.settings.worker_id)
         await asyncio.sleep(0.01)
     raise AssertionError("watch job did not become due")
+
+
+def alerts(ctx):
+    return [AlertEvent.model_validate(envelope.data)
+            for topic, _, envelope in ctx.bus.records if topic == "ops.alerts"]
 
 
 async def test_emits_once_dedups_and_resolves_when_cleared(pg_store):
@@ -156,15 +157,22 @@ async def test_emits_once_dedups_and_resolves_when_cleared(pg_store):
                          ti("c", "queued", queued=7)])
     w = WatchDags(ctx)
     await tick(w, NOW)
-    assert [(e.name, e.status) for e in ctx.queued] == [(CAPACITY, "firing")]
+    sent = alerts(ctx)
+    assert [(e.name, e.status) for e in sent] == [(CAPACITY, "firing")]
+    [envelope] = [record[2] for record in ctx.bus.records]
+    assert envelope.source == "dag_watch"
+    assert envelope.type == "ops.alert.v1"
+    assert envelope.id == hashlib.sha256(
+        f"dag_watch|{sent[0].fingerprint}|firing|{NOW.isoformat()}".encode()).hexdigest()[:32]
     await tick(w, NOW + timedelta(minutes=1))
-    assert len(ctx.queued) == 1                                  # deduped
+    assert len(alerts(ctx)) == 1                                  # deduped
     ctx.connectors["airflow"].tis = []                           # tasks run again
     await tick(w, NOW + timedelta(minutes=2))
-    assert [e.status for e in ctx.queued] == ["firing", "resolved"]
-    assert ctx.queued[1].fingerprint == ctx.queued[0].fingerprint
+    sent = alerts(ctx)
+    assert [e.status for e in sent] == ["firing", "resolved"]
+    assert sent[1].fingerprint == sent[0].fingerprint
     await tick(w, NOW + timedelta(minutes=3))
-    assert len(ctx.queued) == 2                                  # resolved once only
+    assert len(alerts(ctx)) == 2  # resolved once only
 
 
 async def test_failed_alert_is_never_auto_resolved_and_retries_make_one(pg_store):
@@ -176,7 +184,7 @@ async def test_failed_alert_is_never_auto_resolved_and_retries_make_one(pg_store
     await tick(w, NOW + timedelta(minutes=1))
     ctx.connectors["airflow"].tis = []
     await tick(w, NOW + timedelta(minutes=2))
-    assert [(e.name, e.status) for e in ctx.queued] == [("DagTaskFailed", "firing")]
+    assert [(e.name, e.status) for e in alerts(ctx)] == [("DagTaskFailed", "firing")]
 
 
 async def test_per_dag_alert_suppressed_while_capacity_alert_active(pg_store):
@@ -186,7 +194,7 @@ async def test_per_dag_alert_suppressed_while_capacity_alert_active(pg_store):
     await tick(w, NOW)
     ctx.connectors["airflow"].tis = [ti("a", "queued", queued=8), ti("b", "queued", queued=9)]
     await tick(w, NOW + timedelta(minutes=1))
-    assert [e.name for e in ctx.queued] == [CAPACITY]
+    assert [e.name for e in alerts(ctx)] == [CAPACITY]
 
 
 async def test_airflow_error_emits_and_resolves_nothing(pg_store):
@@ -199,7 +207,7 @@ async def test_airflow_error_emits_and_resolves_nothing(pg_store):
         raise httpx.ConnectError("down")
     ctx.connectors["airflow"].task_instances = boom
     await tick(w, NOW + timedelta(minutes=1))
-    assert len(ctx.queued) == 1
+    assert len(alerts(ctx)) == 1
     [job] = await pg_store._exec("SELECT * FROM jobs WHERE unique_key='dag_watch_tick'")
     assert job["status"] == "queued" and job["payload"]["last_at"] == NOW.isoformat()
 

@@ -7,12 +7,10 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from .adapters.base import AdapterError
+from .bus.kafka import KafkaBus
 from .context import build_context
 from .lint_config import check_config
-from .models import AlertEvent, TickEvent
-from .queue import EventQueue
-from .router import Router
+from .models import TickEvent
 from .settings import Settings
 from .worker.app import start_worker
 
@@ -25,7 +23,7 @@ class Feedback(BaseModel):
     comment: str = ""
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, bus=None) -> FastAPI:
     settings = settings or Settings.from_env()
 
     @asynccontextmanager
@@ -44,15 +42,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 else:
                     logging.getLogger(__name__).warning(
                         "prometheus unreachable; skipped config check")
-            ctx.queue = EventQueue(Router(ctx).handle, settings.workers)
-            ctx.queue.start()
+            ctx.bus = bus or KafkaBus(settings.kafka_bootstrap)
+            await ctx.bus.start()
             await start_worker(ctx)
             app.state.ctx = ctx
             yield
         finally:
-            if ctx.queue:
-                await ctx.queue.stop()
+            for task in ctx.consumer_tasks:
+                task.cancel()
+            await asyncio.gather(*ctx.consumer_tasks, return_exceptions=True)
             await ctx.runner.stop()
+            if ctx.bus:
+                await ctx.bus.stop()
             await ctx.store.pool.close()
 
     app = FastAPI(title="ops-copilot", lifespan=lifespan)
@@ -70,28 +71,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             results["database"] = (True, "ok")
         except Exception:
             results["database"] = (False, "unavailable")
+        results["kafka"] = await ctx.bus.healthcheck()
         body = {n: {"ok": ok, "detail": detail} for n, (ok, detail) in results.items()}
         return JSONResponse(body, status_code=200 if all(r[0] for r in results.values()) else 503)
-
-    @app.post("/hooks/{source_name}", status_code=202)
-    async def hook(source_name: str, request: Request):
-        ctx = request.app.state.ctx
-        adapter = ctx.sources.get(source_name)
-        if adapter is None:
-            raise HTTPException(404, f"unknown source {source_name}")
-        body = await request.body()
-        try:
-            events = await asyncio.to_thread(adapter.parse, dict(request.headers), body)
-        except AdapterError as e:
-            raise HTTPException(422, str(e)) from e
-        ids = []
-        for e in events:
-            if isinstance(e, AlertEvent) and e.service is None:
-                e = e.model_copy(update={"service": ctx.config.resolve_service(e.labels)})
-            eid = await ctx.store.save_event(e)
-            ctx.queue.put(eid, e)
-            ids.append(eid)
-        return {"event_ids": ids}
 
     @app.get("/api/events")
     async def events(request: Request, kind: str | None = None, service: str | None = None,
@@ -128,7 +110,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def dev_tick(request: Request):
         if not settings.dev:
             raise HTTPException(404, "not found")
-        request.app.state.ctx.queue.put(None, TickEvent(at=datetime.now(UTC)))
+        await request.app.state.ctx.watch_dags.on_tick(TickEvent(at=datetime.now(UTC)))
         return {"queued": True}
 
     return app

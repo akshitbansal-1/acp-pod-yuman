@@ -15,7 +15,7 @@ export REPO_ROOT
 export
 ANTHROPIC_FROM_ENV_FILE := $(foreach v,ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL,$(if $(filter file,$(origin $(v))),$(v)))
 
-.PHONY: db-up test-db-up test-db-check airflow-up airflow-setup seed-dags dag-fault nodepool-full nodepool-free logs-setup scenario lint-config ops-image ops-config ops-secrets ops-up ops-reload ops-test adserver-image seed-gitops k6 deploy-pilot promote reset load prereqs colima-up cluster-up platform-up seed ui ui-stop down nuke all
+.PHONY: bus-up test-int db-up test-db-up test-db-check airflow-up airflow-setup seed-dags dag-fault nodepool-full nodepool-free logs-setup scenario lint-config ops-image ops-config ops-secrets ops-up ops-reload ops-test adserver-image seed-gitops k6 deploy-pilot promote reset load prereqs colima-up cluster-up platform-up seed ui ui-stop down nuke all
 
 prereqs:
 	@for b in colima docker docker-buildx kind kubectl helm helmfile uv jq yq; do \
@@ -58,13 +58,14 @@ ui:
 	pf monitoring kube-prometheus-stack-grafana 3000:80; \
 	pf gitea gitea-http 3001:3000; \
 	pf ops ops-copilot 8080:8080; \
+	pf ops ops-capture 8082:8080; \
 	pf ops ops-api 8083:8080; \
 	pf ops ops-dashboard 8090:8080; \
 	pf logging opensearch-dashboards 5601:5601; \
 	pf logging opensearch-cluster-master 9200:9200; \
 	pf monitoring kube-prometheus-stack-prometheus 9090:9090; \
 	pf monitoring kube-prometheus-stack-alertmanager 9093:9093; \
-	echo "ops-copilot :8080  ops-api :8083  ops-dashboard :8090  Dashboards :5601  OpenSearch :9200  ArgoCD :8081  Grafana :3000  Gitea :3001  Prometheus :9090  Alertmanager :9093"
+	echo "ops-worker :8080  ops-capture :8082  ops-api :8083  ops-dashboard :8090  Dashboards :5601  OpenSearch :9200  ArgoCD :8081  Grafana :3000  Gitea :3001  Prometheus :9090  Alertmanager :9093"
 
 ui-stop:
 	@test -f local/out/.pf/pids && xargs kill < local/out/.pf/pids; rm -f local/out/.pf/pids; true
@@ -124,6 +125,9 @@ nodepool-free:
 	local/scripts/nodepool_free.sh
 
 # ---- ops-copilot ----
+bus-up:
+	bash local/scripts/bus_up.sh
+
 db-up: ops-secrets
 	bash local/scripts/db_up.sh
 
@@ -134,11 +138,14 @@ test-db-check:
 	@cd ops-copilot && uv run python ../local/scripts/test_db_check.py
 
 ops-test: test-db-check
-	cd ops-copilot && uv run ruff check . && uv run pytest -q
+	cd ops-copilot && uv run ruff check . && uv run pytest -q -m 'not integration'
+
+test-int: test-db-check
+	cd ops-copilot && uv run pytest -q -m integration
 
 ops-image:
 	DOCKER_BUILDKIT=0 docker build -t ops-copilot:dev ops-copilot
-	kind load docker-image ops-copilot:dev --name $(CLUSTER)
+	bash local/scripts/load_ops_image.sh
 
 # Config tree -> one flat ConfigMap; "/" in paths becomes "__" (the app maps it back).
 ops-config:
@@ -151,14 +158,23 @@ ops-secrets:
 	$(KUBECTL) apply -f local/manifests/ops-copilot/namespace.yaml
 	@python3 local/scripts/ops_secrets.py
 
-ops-up: db-up ops-image ops-config
-	$(KUBECTL) apply -f local/manifests/ops-copilot/
-	$(KUBECTL) -n ops rollout restart deploy/ops-copilot
-	$(KUBECTL) -n ops rollout status deploy/ops-copilot --timeout=180s
+ops-up: db-up bus-up ops-image ops-config
+	$(KUBECTL) apply -f local/manifests/ops-copilot/rbac.yaml
+	$(KUBECTL) -n ops delete job/ops-migrate --ignore-not-found --wait=true
+	$(KUBECTL) apply -f local/manifests/ops-copilot/migrate.yaml
+	$(KUBECTL) -n ops wait --for=condition=complete job/ops-migrate --timeout=180s
+	$(KUBECTL) -n ops delete deploy/ops-copilot --ignore-not-found --wait=true
+	@set -e; existing="$$( $(KUBECTL) -n ops get deploy ops-capture ops-worker --ignore-not-found \
+	  -o custom-columns=NAME:.metadata.name,REPLICAS:.spec.replicas --no-headers | awk '$$2 > 0 {print "deployment/" $$1}' )"; \
+	$(KUBECTL) apply -f local/manifests/ops-copilot/deployment.yaml; \
+	if [[ -n "$$existing" ]]; then $(KUBECTL) -n ops rollout restart $$existing; fi
+	$(KUBECTL) -n ops rollout status deploy/ops-capture --timeout=180s
+	$(KUBECTL) -n ops rollout status deploy/ops-worker --timeout=180s
 
 ops-reload: ops-image ops-config
-	$(KUBECTL) -n ops rollout restart deploy/ops-copilot
-	$(KUBECTL) -n ops rollout status deploy/ops-copilot --timeout=180s
+	$(KUBECTL) -n ops rollout restart deploy/ops-capture deploy/ops-worker
+	$(KUBECTL) -n ops rollout status deploy/ops-capture --timeout=180s
+	$(KUBECTL) -n ops rollout status deploy/ops-worker --timeout=180s
 
 # ---- API service and dashboard (PLAN-V2 P5) ----
 api-up: ops-image ops-config
