@@ -5,10 +5,9 @@ from types import SimpleNamespace as NS
 import httpx
 import pytest
 import respx
-from conftest import ROOT
+from conftest import ROOT, service_config
 
 from ops_copilot.checks.base import RunContext
-from ops_copilot.config import Config
 from ops_copilot.connectors.gitea import GiteaConnector
 from ops_copilot.investigator.anthropic_llm import REPORT_SCHEMA, AnthropicLLM
 from ops_copilot.investigator.fake_llm import FakeLLM
@@ -20,7 +19,7 @@ from ops_copilot.models import CheckResult, Evidence, Hypothesis, InvestigationR
 
 @pytest.fixture(scope="module")
 def config():
-    return Config(str(ROOT / "config"), local=True)
+    return service_config(ROOT / "config", local=True)
 
 
 def make_ctx(config, results=None, connectors=None, budget=None, store=None, deploy_2h=False):

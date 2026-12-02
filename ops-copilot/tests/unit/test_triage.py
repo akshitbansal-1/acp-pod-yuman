@@ -7,13 +7,12 @@ import pytest
 import pytest_asyncio
 import respx
 import yaml
-from conftest import ROOT
+from conftest import ROOT, service_config
 
 from ops_copilot.checks.base import RunContext
 from ops_copilot.checks.firing_alerts import FiringAlerts
 from ops_copilot.checks.k8s_snapshot import K8sSnapshot
 from ops_copilot.checks.recent_changes import RecentChanges
-from ops_copilot.config import Config
 from ops_copilot.connectors.gitea import GiteaConnector
 from ops_copilot.context import build_context
 from ops_copilot.db.incidents import IncidentStore
@@ -24,7 +23,7 @@ from ops_copilot.settings import Settings
 
 @pytest.fixture(scope="module")
 def svc():
-    return Config(str(ROOT / "config"), local=True).resolved["dummy-adserver"]
+    return service_config(ROOT / "config", local=True).resolved["dummy-adserver"]
 
 
 def alert(status="firing", fp="fp1", name="AdserverPodRestarting"):

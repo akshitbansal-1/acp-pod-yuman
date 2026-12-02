@@ -3,13 +3,13 @@ kind: Deployment
 metadata:
   name: dummy-adserver-pilot
   namespace: adserver
-  labels: {app: dummy-adserver, track: pilot, version: v1}
+  labels: {app: dummy-adserver, ops.service: dummy-adserver, track: pilot, version: v1}
 spec:
   replicas: 1
   selector: {matchLabels: {app: dummy-adserver, track: pilot}}
   template:
     metadata:
-      labels: {app: dummy-adserver, track: pilot, version: v1}
+      labels: {app: dummy-adserver, ops.service: dummy-adserver, track: pilot, version: v1}
     spec:
       nodeSelector: {pool: apps}
       containers:

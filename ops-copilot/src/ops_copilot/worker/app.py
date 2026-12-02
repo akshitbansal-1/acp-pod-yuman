@@ -20,4 +20,7 @@ async def start_worker(ctx) -> None:
     await ctx.jobs.enqueue(
         "dag_watch_tick", unique_key="dag_watch_tick",
         due_at=datetime.now(UTC) + timedelta(seconds=ctx.settings.tick_s))
+    if ctx.profiles is not None:
+        await ctx.jobs.enqueue("profile_sync", unique_key="profile_sync",
+                               due_at=datetime.now(UTC) + timedelta(seconds=120))
     ctx.runner.start()

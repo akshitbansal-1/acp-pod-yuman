@@ -49,6 +49,10 @@ class DeployVerify:
         self.checks = CHECKS if checks is None else checks
 
     async def on_deploy(self, event: DeployEvent, event_id: str | None = None) -> None:
+        svc = self.ctx.config.resolved.get(event.service)
+        profile_ref, errors = None, []
+        if self.ctx.profiles is not None:
+            svc, profile_ref, errors = await self.ctx.profiles.for_deploy(event)
         async with self.ctx.store.pool.connection() as conn:
             store = Store(self.ctx.store.pool, conn)
             await store._exec("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
@@ -60,16 +64,26 @@ class DeployVerify:
             await store._exec(
                 "UPDATE jobs SET status='cancelled' WHERE status='queued' AND run_id IN "
                 "(SELECT id FROM runs WHERE service=%s AND status='superseded')", (event.service,))
-            svc = self.ctx.config.resolved.get(event.service)
-            if event.track != "pilot" or svc is None:
+            if event.track != "pilot":
                 return
+            if errors:
+                rid = await store.create_run(
+                    "deploy_verify", event.service, "error",
+                    {"event": event.model_dump(mode="json", exclude={"raw"}),
+                     "rounds": [], "error": "; ".join(errors)},
+                    trigger_event_id=event_id, profile_ref=profile_ref)
+                await store._exec("UPDATE runs SET finished_at=now() WHERE id=%s", (rid,))
+                return
+            if svc is None:
+                return
+            due_at = event.started_at + timedelta(seconds=svc.verify["warmup_s"])
             run_id = await store.create_run(
                 "deploy_verify", event.service, "pending",
-                {"event": event.model_dump(mode="json", exclude={"raw"}), "rounds": []},
-                trigger_event_id=event_id, profile_snapshot=asdict(svc))
+                {"event": event.model_dump(mode="json", exclude={"raw"}), "rounds": [],
+                 "first_round_due_at": due_at.isoformat()},
+                trigger_event_id=event_id, profile_snapshot=asdict(svc), profile_ref=profile_ref)
             await Jobs(store).enqueue(
-                "verify_round", run_id, {"n": 1},
-                due_at=event.started_at + timedelta(seconds=svc.verify["warmup_s"]),
+                "verify_round", run_id, {"n": 1}, due_at=due_at,
                 unique_key=f"verify_round:{run_id}:1")
 
 

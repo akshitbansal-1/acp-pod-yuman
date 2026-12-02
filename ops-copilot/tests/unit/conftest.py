@@ -11,9 +11,12 @@ import yaml
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
+from ops_copilot import registry
+from ops_copilot.config import Config
 from ops_copilot.db.migrate import migrate
 from ops_copilot.db.pool import open_pool
 from ops_copilot.db.store import Store
+from ops_copilot.profiles.sources.base import ProfileDoc
 
 ROOT = Path(__file__).resolve().parents[2]
 PAYLOADS = ROOT / "tests" / "fixtures" / "payloads"
@@ -23,9 +26,24 @@ def payload(rel: str) -> bytes:
     return (PAYLOADS / rel).read_bytes()
 
 
+def seed_profile():
+    path = ROOT.parent / "local/gitops-seed/apps/dummy-adserver/ops-profile.yaml"
+    return yaml.safe_load(path.read_text())
+
+
+def service_config(config_dir, local=False, profile=None):
+    config = Config(str(config_dir), local=local)
+    profile = seed_profile() if profile is None else profile
+    name = profile["metadata"]["name"]
+    config.profiles = {name: profile}
+    config.resolved = {name: config._resolve(profile)}
+    config.services = {name: {"name": name, "match": config.resolved[name].match}}
+    return config
+
+
 @pytest.fixture
-def config_dir(tmp_path):
-    """Copy of the real config with sink dirs redirected into tmp_path."""
+def config_dir(tmp_path, monkeypatch):
+    """Real central config with local sinks and a service-owned profile source."""
     d = tmp_path / "config"
     shutil.copytree(ROOT / "config", d)
     a = yaml.safe_load((d / "adapters.yaml").read_text())
@@ -33,6 +51,24 @@ def config_dir(tmp_path):
     a["notifier"]["dir"] = str(tmp_path / "out" / "notifications")
     a["out_dir"] = str(tmp_path / "out")
     a["connectors"] = {}
+    a["profile_sources"] = [{"name": "gitops", "type": "gitea_repo", "repo": "ops/gitops",
+                             "paths": ["apps/*/ops-profile.yaml"]}]
+
+    class SeedSource:
+        def __init__(self, cfg, connector=None):
+            self.name = cfg["name"]
+
+        async def list_all(self):
+            return [ProfileDoc(self.name, "apps/dummy-adserver/ops-profile.yaml", "seed-sha",
+                               yaml.safe_dump(seed_profile()))]
+
+        async def read_at(self, path, ref):
+            return ProfileDoc(self.name, path, ref, yaml.safe_dump(seed_profile()))
+
+        async def healthcheck(self):
+            return True, "seed profile source"
+
+    monkeypatch.setitem(registry.PROFILE_SOURCES, "gitea_repo", SeedSource)
     (d / "adapters.yaml").write_text(yaml.safe_dump(a))
     return d
 

@@ -4,13 +4,12 @@ from types import SimpleNamespace as NS
 import httpx
 import pytest
 import respx
-from conftest import ROOT
+from conftest import ROOT, service_config
 from test_checks import FakeProm
 
 from ops_copilot.checks.base import RunContext
 from ops_copilot.checks.error_templates import ErrorTemplates
 from ops_copilot.checks.new_error_logs import NewErrorLogs
-from ops_copilot.config import Config
 from ops_copilot.connectors.opensearch import OpenSearchConnector
 from ops_copilot.util.logtemplate import template
 from ops_copilot.util.redact import redact
@@ -76,7 +75,7 @@ async def test_connector_health():
 
 @pytest.fixture(scope="module")
 def svc():
-    return Config(str(ROOT / "config"), local=True).resolved["dummy-adserver"]
+    return service_config(ROOT / "config", local=True).resolved["dummy-adserver"]
 
 
 class FakeLogs:

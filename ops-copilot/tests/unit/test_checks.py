@@ -2,17 +2,16 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace as NS
 
 import pytest
-from conftest import ROOT
+from conftest import ROOT, service_config
 
 from ops_copilot.checks.base import RunContext, run_check
 from ops_copilot.checks.pilot_vs_master import PilotVsMaster, breached
 from ops_copilot.checks.pod_health import PodHealth
-from ops_copilot.config import Config
 
 
 @pytest.fixture(scope="module")
 def svc():
-    return Config(str(ROOT / "config"), local=True).resolved["dummy-adserver"]
+    return service_config(ROOT / "config", local=True).resolved["dummy-adserver"]
 
 
 class FakeProm:

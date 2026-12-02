@@ -15,7 +15,9 @@ Read before working:
 4. `docs/PLAN-REMAINING.md` - original M5 and M6 spec (reference for current behaviour); M7 and M8 are replaced by PLAN-V2.
 5. `docs/AGENTIC-ROADMAP.md` - optional follow-up design (approval channels); nothing of it is built.
 
-The architecture below describes the current P1 code. P2 and the later service split have not started.
+P2 is complete, with acceptance evidence in PROGRESS.md section 13.
+The app remains one pod with Postgres jobs; service-owned profiles now come from Git. No later
+service split has started.
 
 ## Hard rules
 
@@ -47,13 +49,15 @@ cd ops-copilot && uv run pytest tests/unit/test_triage.py -q  # one file
 Unit tests need no kind cluster, but need Docker and the test Postgres started by `make test-db-up`.
 `OPS_TEST_DATABASE_URL` can point to another test database; the default is the helper's
 `127.0.0.1:55432/ops_test`. Tests create isolated schemas. `tests/unit/conftest.py` copies the real
-`config/` into a tmp dir, redirects sinks there, and clears `connectors`; HTTP is mocked with
-`respx`; fixtures are in `tests/fixtures/payloads/`.
+`config/` into a tmp dir, redirects sinks there, clears `connectors` and registers a fake Git
+profile source backed by the real service-owned seed profile. HTTP is mocked with `respx`;
+fixtures are in `tests/fixtures/payloads/`.
 
 Lab lifecycle (repo root):
 ```bash
 make colima-up && make ui            # resume after reboot; `make ui-stop ui` after any ops-copilot redeploy
 bash local/scripts/prepare_v2.sh     # P0/P1: run scenario servers only; Airflow and unused UIs stay off
+bash local/scripts/monitoring_window.sh pause # P2: pause unused operator/node exporters
 bash local/scripts/metrics_server_up.sh # install pinned lab Metrics Server; verify top nodes
 make db-up                           # create secrets and start lab Postgres
 make ops-reload                      # rebuild image (DOCKER_BUILDKIT=0), kind load, reapply ConfigMap, restart pod
@@ -68,10 +72,17 @@ Health check: `curl localhost:8080/readyz` must show the phase's required connec
 scenario. During P0/P1 Airflow is intentionally stopped, so its connector fails and the overall
 response is 503; S1-S5 require prometheus, alertmanager, opensearch, kubernetes and gitea healthy.
 Unused UIs stay stopped; `make ui` forwards ports but does not start workloads.
+For tests/image builds on the small VM, the user approved temporarily stopping the kind nodes:
+`bash local/scripts/kind_build_window.sh pause`, run tests/build, then use its `resume` action.
+This preserves node containers and data. Build and load sequentially; an already-built ops image
+can be loaded only onto the apps node with `bash local/scripts/load_ops_image.sh`.
+Do not pause nodes or reload during scenarios. Restore the operator before configuration changes
+with `bash local/scripts/monitoring_window.sh resume`. Prometheus, Alertmanager and kube-state-metrics
+stay active during this operator/exporter pause.
 
 ## Architecture (big picture)
 
-P1 is still one FastAPI deployment: `POST /hooks/{source}` (`main.py`) -> source adapter
+P2 is still one FastAPI deployment: `POST /hooks/{source}` (`main.py`) -> source adapter
 `parse()` -> async Postgres event store -> `EventQueue` -> `Router.handle` (`router.py`) ->
 playbook. Postgres owns events, runs, jobs, incidents, notes, notifications and alert state.
 `db/store.py` is the async repository; `db/incidents.py` and `db/notifications.py` persist records
@@ -82,8 +93,8 @@ v1 SQLite data. The old SQLite PVC is retained but no longer mounted.
 180-second leases renewed every 30 seconds, and three attempts by default. Retry delays are
 30, 120, then 300 seconds when the configured attempt limit permits. A recurring `dag_watch_tick`
 job replaces the scheduler and persists its last tick time;
-`/api/dev/tick` with `OPS_DEV=1` can wake it. Kafka, separate capture/worker/API services and
-service-owned profiles remain future work.
+`/api/dev/tick` with `OPS_DEV=1` can wake it. Kafka and separate capture/worker/API services remain
+future work. Service-owned profiles are implemented in P2.
 
 Pluggability: every external tool is a class chosen by a `type` string in `config/adapters.yaml`, mapped in `registry.py`.
 Adding a tool = one class + one line in `registry.py` + config.
@@ -102,8 +113,14 @@ The lab secret supplies `OPS_DATABASE_URL`, generated from local `OPS_POSTGRES_P
 The deployment sets `OPS_WORKER_ID` from the pod name, `OPS_LEASE_S=180`, and
 `OPS_RUNNER_CONCURRENCY=4`. `OPS_DB_PATH` is no longer used.
 
-Config layering (`config.py`): `signals/<file>.yaml` holds PromQL templates with `${var}` (each query must return a vector with a `track` label) -> `archetypes/` picks signals, deploy checks, verify settings -> `services/<name>.yaml` sets vars, overrides, match labels -> `local.yaml` merged last when `OPS_LOCAL=1`.
-Resolved per service into `ResolvedService`.
+P2 source config layering: `signals/<file>.yaml` holds PromQL templates with `${var}` (each query
+must return a vector with a `track` label); strict Archetype documents supply defaults. ServiceProfile
+documents now live beside deployables in Git (`apps/<service>/ops-profile.yaml`); `profiles/resolve.py`
+merges archetype, profile and lab overrides into the existing `ResolvedService`. `config/services/`
+has been removed from source and the deployed P2 image.
+`profiles/sync.py` reads configured Gitea/GitHub sources every 120 seconds into Postgres, validates
+new content, and selects exact deploy revisions with a recorded latest-profile fallback. Runs snapshot
+their resolved profile and source ref. GitHub credentials use only the Authorization header.
 `make ops-config` flattens the config tree into one ConfigMap (`/` becomes `__`); the loader maps it back.
 
 Investigator (`investigator/`): `LLMClient` protocol with `fake_llm` and `anthropic_llm` (manual tool loop with a small budget, redacted traces in `local/out/llm-traces/`).

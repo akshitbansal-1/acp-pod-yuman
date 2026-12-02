@@ -1,0 +1,22 @@
+apiVersion: ops-copilot.io/v1
+kind: ServiceProfile
+metadata:
+  name: dummy-adserver
+  owner: serving
+spec:
+  extends: rtb_serving
+  match: {namespace: adserver, app: dummy-adserver}
+  vars:
+    selector: 'namespace="adserver",app="dummy-adserver"'
+    requests_metric: adserver_requests_total
+    latency_metric: adserver_request_duration_seconds
+    bid_requests_metric: adserver_bid_requests_total
+    bids_metric: adserver_bids_total
+    timeouts_metric: adserver_bid_timeouts_total
+    window: 5m
+  verification:
+    initialDelaySeconds: 300
+  # Lab tuning: ~40 pilot rps makes ratio signals noisy; nobid changes bid_rate by ~15%.
+  signals:
+    bid_rate: {maxRelChange: 0.06}
+    timeout_rate: {maxRelChange: 1.0, minAbsChange: 0.004}

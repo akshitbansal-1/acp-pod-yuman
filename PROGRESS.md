@@ -1,7 +1,7 @@
 # PROGRESS
 
-Current milestone: **v2 P0 and P1 complete. P2 awaits user go-ahead. M6 paused (built, S6 not verified; redone in PLAN-V2 P6).**
-Last updated: 2026-12-01. M6 and the v2 design are preserved in the pre-P0 checkpoint commit.
+Current milestone: **v2 P0-P2 complete. P3 is next. M6 paused (built, S6 not verified; redone in PLAN-V2 P6).**
+Last updated: 2026-12-02. M6 and the v2 design are preserved in the pre-P0 checkpoint commit.
 
 A new session should read, in this order: this file, then `docs/ARCHITECTURE-V2.md` (target design),
 then `docs/PLAN-V2.md` (phases P0 to P6 with "Done when" checks), then `docs/PLAN-REMAINING.md` (original
@@ -19,7 +19,7 @@ M5 and M6 spec, still the reference for how M5/M6 behave), then `docs/AGENTIC-RO
 - Never commit secrets (`.env` is gitignored). Simplest code that passes. Log deviations here.
 
 ## 1. Locked stack
-The v2 decisions below (2026-12-01) are landing phase by phase. Current runtime is P1: a monolith
+The v2 decisions below (2026-12-01) are landing phase by phase. Current runtime is P2: a monolith
 with Postgres state/jobs and in-process intake; Kafka and the process split are still future work.
 Colima (profile `ops-lab`, 8 CPU / 10 GB, Mac has 16 GB) + kind `ops-lab` (3 nodes: control-plane,
 worker `pool=apps`, worker `pool=airflow-workers` tainted `dedicated=airflow:NoSchedule`) + Helm via
@@ -63,9 +63,9 @@ Decisions made 2026-12-01 (user), detailed in `docs/ARCHITECTURE-V2.md` section 
 | M4 logs | done: S4 passes, S1-S3 re-pass with logs in the loop |
 | M5 triage + AI investigator | done: S5 passes in fake and anthropic mode, S2 AI note verified, S1-S4 pass |
 | M6 Airflow + DAG watch | paused; detectors previously verified live, S6 and FAULT_report_03 acceptance still open for P6; Airflow at 0 |
-| v2 re-architecture (PLAN-V2 P0 to P6) | P0 and P1 complete; P2 not authorized |
+| v2 re-architecture (PLAN-V2 P0 to P6) | P0-P2 complete; P3 is next |
 
-Quality: 140 tests, `ruff` clean (`make ops-test`, verified 2026-12-01).
+Quality: 187 tests, `ruff` clean (unchanged application source gate); P2 live acceptance passed 2026-12-02.
 
 ## 3. Resume the environment (after a reboot or a fresh terminal)
 ```
@@ -102,7 +102,7 @@ Never inspect their values. `make test-db-up` starts the separate Docker test DB
 - `make scenario S=S2` or `python3 local/scenarios/run.py S1 S2 ...`; report in `local/out/scenario-report.md`.
 - `make lint-config` runs every resolved signal query against Prometheus (also runs at pod startup).
 
-## 5. How it works today (P1, `ops-copilot/src/ops_copilot/`)
+## 5. How it works today (P2 complete; `ops-copilot/src/ops_copilot/`)
 
 One FastAPI pod still owns webhook intake and the read API. Sources, configuration, checks and
 read-only connectors retain their v1 behavior; long-running work and state now live in Postgres.
@@ -113,7 +113,7 @@ read-only connectors retain their v1 behavior; long-running work and state now l
 - **Database**: `db/pool.py` owns the async psycopg pool; `db/migrate.py` applies numbered SQL once
   from an initContainer. SQL only initializes the empty POC schema; no SQLite data is imported.
   Tables: events, changes, runs, verify_rounds, jobs, incidents, incident_notes, notifications,
-  feedback, llm_usage and dag_alerts. Profiles/capture tables arrive in P2/P3.
+  feedback, llm_usage, dag_alerts and profiles. Capture tables arrive in P3.
   `db/store.py` keeps the previous repository method meanings with async calls; recent_deploys reads
   changes. Internal event/run sequences preserve insertion-order API results.
 - **Jobs**: `db/jobs.py` claims due work with FOR UPDATE SKIP LOCKED; `worker/runner.py` runs up to 4
@@ -145,10 +145,14 @@ read-only connectors retain their v1 behavior; long-running work and state now l
   formats. Advisory locks serialize snapshot reads and full renders across workers. Notification
   delivered_at/delivery_error is recorded; failed delivery retries the job. Old SQLite PVC is
   retained without a mount. File outputs and traces remain under local/out (pod /ops-out).
-- **Config/checks/connectors**: config.py still merges signals -> archetypes -> config/services ->
-  local.yaml. ResolvedService and all signal thresholds remain unchanged. Checks run through
+- **Config/checks/connectors**: strict service profiles now come from Git into Postgres; resolution
+  merges central archetypes, service profiles and local.yaml. config/services is removed.
+  Runs retain an exact-revision profile reference and immutable resolved snapshot; invalid profiles
+  produce error runs while alerts retain the latest valid match block. ResolvedService and all
+  existing signal thresholds remain unchanged. Checks run through
   run_check with a 20 s timeout. Connectors remain read-only: prometheus, alertmanager, kubernetes,
-  opensearch, gitea and airflow. Source adapters remain argocd, alertmanager, cdevents and generic.
+  opensearch, gitea, github and airflow. Source adapters remain argocd, alertmanager, cdevents and generic.
+  Profile sources are gitea_repo and github_repo; profile_sync is a durable 120-second recurring job.
 - **API**: /healthz /readyz /hooks/{source} /api/events /api/runs /api/runs/{id} /api/incidents
   /api/feedback /api/dev/tick. Required readiness includes database; Airflow failure is intentional
   during P1. Run and incident fields consumed by the scenario runner are preserved.
@@ -158,6 +162,38 @@ read-only connectors retain their v1 behavior; long-running work and state now l
   Local verification stays window 2m, warmup 120 s, interval 60 s, 10 rounds, failure threshold 2.
 
 ## 6. Deviations from the plan (and why)
+- Host resource evidence after the repeated P2 safety stop: vm.swapusage reports 23848.81 MiB used
+  out of 24576 MiB, only 727.19 MiB free; host free pages ~59 MiB. This makes host memory pressure
+  a likely contributor, not a proven application defect. The user closed applications; host swap
+  fell to 12405.94 MiB, headroom returned and all P2 checks then passed. VM available memory was
+  over 5 GiB, so the user's authorization to increase VM memory was not needed.
+- 2026-12-02 P2 acceptance safety stop despite the approved operator/exporter pause: S2 passed,
+  but during S3 the VM reached load 77.49, 71-86 runnable processes and 0% idle CPU. App and
+  Postgres readiness failed and node metrics became partly unavailable. Interrupted the batch;
+  retained local/out/p2-scenarios.log and p2-scenarios-attempt1-report.md. The interrupted batch
+  did not establish S3 acceptance; the subsequent unchanged retry passed S1/S3/S4/S5, and S10,
+  invalid-profile and outage checks also passed after host memory pressure was relieved.
+  k6 had grown to ~1.3 GiB and ~89% of one core, so restarted it between checks without changing
+  RATE=200. This did not restore headroom (load 78.84); scaled k6 to 0 using pause_load.sh while
+  checks were held. Cleanup restored master/pilot v1/none, confirmed live before the retry.
+  App has 0 restarts, Postgres
+  has 1 from the previously approved kind restart. No acceptance threshold/code was changed.
+- First P2 S1 attempt (565bce6e5483) ended fail: rounds 1-6 pass, 7-8 fail on p99 only.
+  Round 7 pilot/master 0.09587/0.06254 s (+53%); round 8 0.09434/0.07367 s (+28%).
+  Logs and pod health passed; node CPU after verdict 8%/24%/2%. Raw run retained in
+  local/out/p2-s1-attempt1.json. Thresholds and preserved verdict/check code were unchanged;
+  unchanged retry 901d613d6dde passed all ten rounds. Both attempts remain retained (as for P0/P1).
+- P2 safety stop: concurrent ops image build and make seed-gitops preparation caused infrastructure
+  probe timeouts and Metrics API unavailability. VM uptime 4:15 reported load 20.75/10.38/5.75;
+  Metrics Server and Fluent Bit had new liveness failures, with operator, ArgoCD, Postgres and app
+  readiness timeouts. Stopped the task's ops-reload process and temporary build container before
+  deployment. No P2 acceptance scenario was running. User approved pausing kind for tests/build,
+  then restoring it. Sequential isolated build succeeded; Airflow remained at 0 throughout.
+- P2 S10 clarification (user approved): temporarily remove only local.yaml verify_override.warmup_s
+  before S10 and restore it afterward, outside the scenario runner. This lets the profile's own
+  initialDelaySeconds control its scheduled first round while preserving normal lab overrides.
+- P2 required Git seed/scenario scripts previously embedded the Gitea password in clone URLs.
+  Changed the necessary clone paths to credential-free URLs with GIT_ASKPASS; no GitHub writes.
 - P1 POC clarification (user): no v1 data is migrated. Postgres starts empty; numbered SQL initializes
   its schema only. SQLite PVC/data remains untouched, and four v1 files produced after P0 (including
   the old changes timeline) were preserved in `archive-v1/p1-cutover/` with verified hashes.
@@ -173,8 +209,8 @@ read-only connectors retain their v1 behavior; long-running work and state now l
 - First P1 S1 attempt (`2b44a3392698`) ended fail after six pass rounds and two p99 breaches:
   pilot 0.05913/0.06091 s vs master 0.04838/0.04692 s (+22%/+30%). Other checks passed; node CPU
   3%/11%/1%. Deploy check source is byte-identical to checkpoint 7d8d2e5. Evidence retained in
-  `local/out/p1-s1-attempt1.json` and p1-scenarios.log. Rerun S1 unchanged after the batch;
-  do not change thresholds to manufacture a passing baseline. P0 also had a noisy first S1 attempt.
+  `local/out/p1-s1-attempt1.json` and p1-scenarios.log. Unchanged retry ad23b3288a69 passed ten rounds;
+  thresholds were not changed. P0 also had a noisy first S1 attempt.
 - A delegated P1 test edit accidentally removed 12 triage tests. Automatic review blocked restoration
   because uncommitted work might be overwritten. User explicitly approved restoration; root restored
   all 13 original test names and ported their bodies. No test coverage remains missing from that error.
@@ -400,12 +436,11 @@ This checklist supersedes the M6 resume instructions above: Airflow stays scaled
   worker2 112m / 382Mi. No new env vars or Make targets in P0; `COLIMA_CPU` default changed to 8.
   New local scripts: `prepare_v2.sh`, `metrics_server_up.sh`; commands documented in CLAUDE.md.
 
-P1 plan approved after P0 passed. P2 is out of scope.
-P0 code/docs changes are uncommitted; checkpoint commit is `7d8d2e5`. Current P1 activity is in section 12.
+P0/P1 code and docs are committed in `a926e47`; checkpoint commit is `7d8d2e5`.
 For a fresh shell: `make colima-up` (8 CPU / 10 GB), `bash local/scripts/prepare_v2.sh`, `make ui`;
 check required readiness and node resources. Port-forwards from this session are bounded and may
 expire; restart them when needed. Preserve `baseline-v1-report.md` and `archive-v1/` through P1.
-Keep OPS_LLM_MODE=fake and P2 untouched. P1 task status follows.
+Keep OPS_LLM_MODE=fake. P1 acceptance follows; P2 task status is in section 13.
 
 ## 12. P1 Postgres and durable jobs (complete, 2026-12-01)
 
@@ -457,7 +492,7 @@ and fail verdict match P0. Final gate: Ruff clean, 140 tests passed in 15.36 s; 
 passed SHA-256 checks, and the four deploy helpers plus three deploy checks match checkpoint source exactly.
 S9 recovery acceptance PASS; log `local/out/p1-s9.log`, report `p1-s9-report.md`.
 No scenario is running. Airflow and unused UIs remain stopped; pilot reset to v1/none by the runner.
-P2 not started and requires user go-ahead. Next: review/suggest a P1 commit; do not start P2.
+P1 committed as `a926e47` at the user's request. P2 plan approved; see section 13.
 To resume after reboot: `make colima-up`, `bash local/scripts/prepare_v2.sh`, `make db-up`, `make ui`;
 check required readiness and node resources. For local tests, run `make test-db-up` then `make ops-test`.
 No v1 data import or production migration is needed for this POC.
@@ -471,3 +506,55 @@ New P1 settings:
 
 New targets: db-up, test-db-up, test-db-check. ops-up now includes Postgres. P1 starts empty and
 does not import v1 data; old SQLite PVC/data and both v1 output archives are retained.
+
+## 13. P2 service-owned profiles (complete, 2026-12-02)
+
+All Done when evidence: local/out/p2-acceptance.md. P2 checkpoint requested by the user
+on 2026-12-02; no P3 implementation is included in this checkpoint.
+
+- [x] Strict models, archetype conversion and resolution; existing resolved data identical to P1.
+- [x] Read-only Gitea/GitHub sources, official API citations and credential-safety tests.
+- [x] Profiles schema/repository, durable 120-second sync, validation and version handling.
+- [x] Deploy revision reads/fallback, immutable snapshots, invalid-profile error runs.
+- [x] Service-owned Gitops profile and ops.service labels; central config/services removed.
+- [x] Ruff clean and 187 tests pass; Python 3.12 image imports models and packages migration 002.
+- [x] S1-S5 baseline verdicts match in fake mode; retries/provenance retained.
+- [x] S10 exact-commit/delay check; only the approved lab delay override was temporarily removed.
+- [x] Invalid-profile error path and restoration; five-minute Gitea outage/recovery.
+- [x] Evidence, status, deviations, command and architecture documentation updated.
+
+Regression: S1 901d613d6dde pass (10/10 rounds), S2 b70017b62d91 fail/p99_latency,
+S3 969ee175fc46 fail/bid_rate, S4 86dc7cb8a3c5 fail/logs with metrics passing both rounds,
+S5 INC-0012 both notes cite the v2 deploy. Comparison: local/out/p2-baseline-comparison.md.
+S1 is the unchanged retry; S2 is the accepted first-batch result on the same image. First S1
+failure and interrupted batch retained; baseline-v1-report.md remains untouched.
+
+S10 PASS 8e064ce3fd43, ref 56bfe5906171d7168c2bf0d1c1dbab3ec81e66b2, delay exactly 30 s,
+first round 02:17:03Z after due 02:17:02Z. Cached profile still had be02e83c... at run creation,
+proving read-at-revision. Normal local.yaml was restored byte-for-byte and reapplied afterward.
+Invalid profile stored valid=false in 49.21 s; next deploy 59ea9bb8e8ac ended error naming
+spec.unexpectedP2Field, with no rounds. Restored profile synced valid=true. Intentional error
+run/history retained. Gitea outage 02:24:30-02:29:30Z: errors/retries logged, cached profile
+resolution stayed usable, first post-readiness sync succeeded at 02:31:38.717Z with errors=[]
+and the same single recurring job. Raw reports/logs/JSON referenced in p2-acceptance.md.
+The first read-only outage probe omitted required started_at; fixed the probe only, no app change.
+
+Current lab: app ops-copilot-6fd4d4cfd5-trgkx Ready/0 restarts, image
+bc15df7eb016249b4ed07a9381071e4d7a16b094cb67b073ba869a8e50e2f6ec. Postgres Ready, 1 restart
+from approved kind pause/resume. Master v1 4/4, pilot v1 1/1, valid profile restored. Required
+readyz connectors ok; Airflow intentionally off (overall 503 expected). No scenario running.
+Final node CPU 3%/9%/0%, memory 12%/28%/1%; VM available RAM 5256 MiB. User closed host apps;
+no Colima RAM increase was needed. Airflow/UIs remain off. Operator/exporters remain paused
+with approval; restore operator before P3 Helm/config changes.
+
+No new P2 Make targets or application env names. Existing GITHUB_TOKEN placeholder is now
+forwarded to the app secret for header-only read-only GitHub sources; no live GitHub calls or
+real-model runs. Operational scripts: set_profile.sh, profile_outage.sh, kind_build_window.sh
+pause/resume (preserves node containers/data), load_ops_image.sh (apps node only),
+monitoring_window.sh pause/resume, restart_load.sh and pause_load.sh (between scenarios only).
+prepare_v2.sh restores k6 to 1. Git seed/clone helpers use askpass instead of credential URLs.
+
+Resume: make colima-up; bash local/scripts/prepare_v2.sh; make db-up; make ui. Keep fake mode,
+Airflow/UIs off and the approved monitoring reduction until P3 needs its operator. Check host
+memory pressure and node resources first. Tests: make test-db-up then make ops-test; use the
+approved kind pause/build window if needed. No retained lab data was deleted.

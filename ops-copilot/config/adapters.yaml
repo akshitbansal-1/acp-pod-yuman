@@ -3,6 +3,8 @@ sources:
   - {name: alertmanager, type: alertmanager}    # POST /hooks/alertmanager
   - {name: cdevents,     type: cdevents}        # POST /hooks/cdevents
 out_dir: /ops-out
+profile_sources:
+  - {name: gitops, type: gitea_repo, repo: ops/gitops, paths: ["apps/*/ops-profile.yaml"]}
 ignore_alerts: [Watchdog, InfoInhibitor]
 incident_platform: {type: file_incidents, dir: /ops-out/incidents}
 notifier:          {type: file_notifier,  dir: /ops-out/notifications}

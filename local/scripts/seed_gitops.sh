@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
-# Push local/gitops-seed into Gitea ops/gitops (only if repo empty) and apply ArgoCD Applications.
+# Sync local/gitops-seed into Gitea ops/gitops and apply ArgoCD Applications.
 set -euo pipefail
 . "$(dirname "$0")/_common.sh"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
-git clone -q "http://ops:${GITEA_ADMIN_PASSWORD}@${GITEA}/ops/gitops.git" "$WORK/g" 2>/dev/null
+# Git receives credentials through askpass, never through its URL or output.
+cat > "$WORK/askpass" <<'ASKPASS'
+#!/usr/bin/env bash
+case "$1" in
+  *Username*) printf '%s\n' ops ;;
+  *Password*) printf '%s\n' "$GITEA_ADMIN_PASSWORD" ;;
+esac
+ASKPASS
+chmod 700 "$WORK/askpass"
+export GIT_ASKPASS="$WORK/askpass" GIT_TERMINAL_PROMPT=0
+git clone -q "http://${GITEA}/ops/gitops.git" "$WORK/g"
 cd "$WORK/g"; git config user.name ops; git config user.email ops@example.local
 git checkout -q -B main
 cp -R "$ROOT/local/gitops-seed/." .

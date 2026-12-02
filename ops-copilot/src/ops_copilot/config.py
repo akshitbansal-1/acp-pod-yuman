@@ -1,13 +1,11 @@
 """Config loader.
 
-Reads <config_dir>/adapters.yaml, signals/, archetypes/, services/ and (when local)
-local.yaml merged last. A file whose name contains "__" is treated as living in a
-subdirectory ("services__x.yaml" -> services/x.yaml), because a Kubernetes ConfigMap
-cannot hold nested paths.
+Reads central adapters, signals, archetypes and optional lab overrides.
+Service profiles are loaded from their source into Postgres by ProfileSync.
+A file name containing "__" maps back to a subdirectory in a flattened ConfigMap.
 """
 from dataclasses import dataclass
 from pathlib import Path
-from string import Template
 from typing import Any
 
 import yaml
@@ -56,8 +54,9 @@ class Config:
         self.local: dict = files.get("local.yaml", {}) if local else {}
         self.signals = {Path(k).stem: v for k, v in files.items() if k.startswith("signals/")}
         self.archetypes = {Path(k).stem: v for k, v in files.items() if k.startswith("archetypes/")}
-        self.services = {v["name"]: v for k, v in files.items() if k.startswith("services/")}
-        self.resolved = {n: self._resolve(s) for n, s in self.services.items()}
+        self.profiles: dict = {}
+        self.resolved: dict[str, ResolvedService] = {}
+        self.services: dict = {}
 
     @property
     def ignore_alerts(self) -> set[str]:
@@ -77,35 +76,9 @@ class Config:
         return self.adapters.get("links", {})
 
     def _resolve(self, svc: dict) -> ResolvedService:
-        name = svc["name"]
-        arch = self.archetypes.get(svc.get("archetype"))
-        if arch is None:
-            raise ConfigError(f"service {name}: unknown archetype {svc.get('archetype')!r}")
-        lib = self.signals.get(arch["signals_file"])
-        if lib is None:
-            raise ConfigError(f"archetype of {name}: unknown signals_file {arch['signals_file']!r}")
-        variables = {**svc.get("vars", {}), **self.local.get("vars_override", {})}
-        verify = {**arch.get("verify", {}), **self.local.get("verify_override", {})}
-        defs = {**lib, **(svc.get("extra_signals") or {})}
-        overrides = svc.get("overrides") or {}
+        from ops_copilot.profiles.resolve import resolve
 
-        def render(sig: str) -> dict:
-            if sig not in defs:
-                raise ConfigError(f"service {name}: unknown signal {sig!r}")
-            d = {**defs[sig], **overrides.get(sig, {})}
-            try:
-                d["query"] = Template(d["query"]).substitute(variables).strip()
-            except KeyError as e:
-                raise ConfigError(f"service {name}: signal {sig}: undefined variable {e}") from e
-            return d
-
-        names = list(arch["signals"]) + list(svc.get("extra_signals") or {})
-        traffic = arch["traffic_signal"]
-        return ResolvedService(
-            name=name, owner_team=svc.get("owner_team"), match=svc.get("match", {}),
-            vars=variables, traffic_signal=traffic, min_pilot_rps=arch.get("min_pilot_rps", 5),
-            signals={n: render(n) for n in names}, traffic_query=render(traffic)["query"],
-            deploy_checks=list(arch.get("deploy_checks", [])), verify=verify)
+        return resolve(svc, self.archetypes, self.signals, self.local)
 
     def resolve_service(self, labels: dict[str, str]) -> str | None:
         """Map alert labels to a service name using each service's `match` block."""

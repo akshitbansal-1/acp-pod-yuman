@@ -64,13 +64,16 @@ class Store:
 
     async def create_run(self, playbook: str, service: str | None, status: str = "running",
                          data: dict | None = None, trigger_event_id: str | None = None,
-                         profile_snapshot: dict | None = None) -> str:
+                         profile_snapshot: dict | None = None,
+                         profile_ref: dict | None = None) -> str:
         rid = uuid.uuid4().hex[:12]
         await self._exec(
             "INSERT INTO runs (id, playbook, service, status, started_at, data, "
-            "trigger_event_id, profile_snapshot) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            "trigger_event_id, profile_snapshot, profile_ref) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (rid, playbook, service, status, datetime.now(UTC), Jsonb(data or {}),
-             trigger_event_id, Jsonb(profile_snapshot) if profile_snapshot is not None else None),
+             trigger_event_id, Jsonb(profile_snapshot) if profile_snapshot is not None else None,
+             Jsonb(profile_ref) if profile_ref is not None else None),
         )
         return rid
 

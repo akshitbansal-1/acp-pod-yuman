@@ -11,6 +11,7 @@ from .db.pool import open_pool
 from .db.store import Store
 from .investigator.anthropic_llm import AnthropicLLM
 from .investigator.fake_llm import FakeLLM
+from .profiles.sync import ProfileSync
 from .settings import Settings
 from .worker.app import configure_worker
 
@@ -33,6 +34,7 @@ class AppContext:
     llm: Any = None
     jobs: Any = None
     runner: Any = None
+    profiles: Any = None
 
 
 async def build_context(settings: Settings) -> AppContext:
@@ -52,6 +54,13 @@ async def build_context(settings: Settings) -> AppContext:
         ctx.jobs = Jobs(ctx.store)
         for s in adapters.get("sources", []):
             ctx.sources[s["name"]] = registry.SOURCES[s["type"]](s, ctx)
+        profile_sources = {}
+        for cfg in adapters.get("profile_sources", []):
+            connector = ctx.connectors.get(cfg["type"].removesuffix("_repo"))
+            profile_sources[cfg["name"]] = registry.PROFILE_SOURCES[cfg["type"]](cfg, connector)
+        if profile_sources:
+            ctx.profiles = ProfileSync(ctx, profile_sources)
+            await ctx.profiles.sync_once()
         ctx.llm = _build_llm(settings, config)
         configure_worker(ctx)
         return ctx

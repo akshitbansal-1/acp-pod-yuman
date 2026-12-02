@@ -33,6 +33,7 @@ if __name__ == "__main__":
         values.pop("ANTHROPIC_API_KEY", None)
     values.update({key: os.environ.get(key, "")
                    for key in ("AIRFLOW_USER", "AIRFLOW_PASSWORD")})
+    values["GITHUB_TOKEN"] = os.environ.get("GITHUB_TOKEN", "")
     values["OPS_DATABASE_URL"] = (
         f"postgresql://ops_copilot:{quote(password, safe='')}@postgres.ops:5432/ops_copilot")
     apply_secret("ops-postgres", {"POSTGRES_PASSWORD": password})

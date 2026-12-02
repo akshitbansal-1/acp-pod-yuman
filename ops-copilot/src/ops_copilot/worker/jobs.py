@@ -18,6 +18,8 @@ def handlers(ctx) -> dict:
         "triage": ctx.triage.run,
         "ai_note": partial(ai_note, ctx),
         "dag_watch_tick": ctx.watch_dags.run_tick,
+        **({"profile_sync": lambda job: ctx.profiles.run(job, ctx.settings.worker_id)}
+           if ctx.profiles is not None else {}),
     }
 
 

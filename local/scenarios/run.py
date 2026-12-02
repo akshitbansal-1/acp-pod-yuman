@@ -244,6 +244,34 @@ def s9(res: dict):
             and "p99_latency" in run["data"].get("failing_signals", []) and not errors)
 
 
+def s10(res: dict):
+    """Run with only the lab initial-delay override removed before starting S10."""
+    delay = 30
+    since = datetime.now(UTC)
+    try:
+        revision = sh("bash", "local/scripts/set_profile.sh", str(delay), "v2", "latency").strip()
+        run = wait_for(lambda: find_run("v2", since), 5 * 60, 2, "profile-revision run")
+        rid = run["id"]
+        res["run"] = rid
+        ref = run.get("profile_ref") or {}
+        expected_due = datetime.fromisoformat(run["data"]["event"]["started_at"])
+        due = datetime.fromisoformat(run["data"]["first_round_due_at"])
+        actual_delay = (due - expected_due).total_seconds()
+        snapshot_delay = run["profile_snapshot"]["verify"]["warmup_s"]
+        if ref.get("ref") != revision or actual_delay != delay or snapshot_delay != delay:
+            res["notes"] = (f"profile_ref={ref} expected_ref={revision} "
+                            f"due_delay={actual_delay}s snapshot_delay={snapshot_delay}s")
+            return False
+        run = wait_run_done("v2", since, 8 * 60)
+        rounds = run["data"].get("rounds", [])
+        first_at = datetime.fromisoformat(rounds[0]["at"]) if rounds else None
+        res["notes"] = (f"profile_ref={revision} delay={actual_delay:.0f}s due={due.isoformat()} "
+                        f"first_round={first_at} status={run['status']}")
+        return bool(first_at and first_at >= due and run["status"] != "error")
+    finally:
+        sh("bash", "local/scripts/set_profile.sh", "300", "v1", "none")
+
+
 SCENARIOS = {
     "S1": ("deploy-pilot v2 FAULT=none -> run ends pass", s1),
     "S2": ("deploy-pilot v2 FAULT=latency -> fail on p99_latency, verdict + incident",
@@ -257,6 +285,7 @@ SCENARIOS = {
            "airflow-workers); tasks run again after nodepool_free", s6),
     "S8": ("5x clean deploy with load spike -> no run ends fail", s8),
     "S9": ("restart after round 1 -> same run resumes and fails on p99_latency", s9),
+    "S10": ("profile delay and pilot in one commit -> exact revision and first-round due time", s10),
 }
 
 

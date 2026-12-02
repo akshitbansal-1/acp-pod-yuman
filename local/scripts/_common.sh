@@ -4,7 +4,17 @@ set -a; . "$ROOT/.env"; set +a
 GITEA=localhost:3001
 clone_gitops() {
   WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
-  git clone -q "http://ops:${GITEA_ADMIN_PASSWORD}@${GITEA}/ops/gitops.git" "$WORK/g"
+  # Git receives credentials through askpass, never through its URL or output.
+  cat > "$WORK/askpass" <<'ASKPASS'
+#!/usr/bin/env bash
+case "$1" in
+  *Username*) printf '%s\n' ops ;;
+  *Password*) printf '%s\n' "$GITEA_ADMIN_PASSWORD" ;;
+esac
+ASKPASS
+  chmod 700 "$WORK/askpass"
+  export GIT_ASKPASS="$WORK/askpass" GIT_TERMINAL_PROMPT=0
+  git clone -q "http://${GITEA}/ops/gitops.git" "$WORK/g"
   cd "$WORK/g"; git config user.name ops; git config user.email ops@example.local
   D=apps/dummy-adserver
 }
