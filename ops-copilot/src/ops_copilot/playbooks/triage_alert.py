@@ -12,6 +12,7 @@ from ..db.jobs import Jobs
 from ..db.notifications import NotificationStore
 from ..investigator.render import render_findings
 from ..models import AlertEvent, CheckResult
+from ..util import eggs
 
 log = logging.getLogger(__name__)
 CONTEXT_CHECKS = ("recent_changes", "firing_alerts", "k8s_snapshot", "pilot_vs_master",
@@ -47,10 +48,14 @@ class TriageAlert:
             if a.status == "resolved":
                 if existing:
                     iid = existing
-                    await inc.resolve(iid, f"Alert `{a.name}` resolved.")
+                    [opened] = await tx._exec("SELECT opened_at, now() AS now FROM incidents "
+                                              "WHERE id=%s", (iid,))
+                    egg = eggs.resolve_line(opened["opened_at"], opened["now"])
+                    suffix = f"\n\n_{egg}_" if egg else ""
+                    await inc.resolve(iid, f"Alert `{a.name}` resolved.{suffix}")
                     await NotificationStore(tx).send(
                         f"{a.name} resolved ({a.service or 'unknown service'})",
-                        f"Incident {iid} resolved.", "info", job["id"])
+                        f"Incident {iid} resolved.{suffix}", "info", job["id"])
                     await tx._exec("UPDATE jobs SET payload=%s WHERE id=%s",
                                    (Jsonb({**job["payload"], "incident": iid}), job["id"]))
             elif job["run_id"] is None:

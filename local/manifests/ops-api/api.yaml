@@ -1,0 +1,44 @@
+# API service (PLAN-V2 P5): read-only over Postgres plus POST /api/feedback. Same image as the worker.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ops-api, namespace: ops}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: ops-api}}
+  template:
+    metadata: {labels: {app: ops-api}}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector: {pool: apps}
+      containers:
+        - name: ops-api
+          image: ops-copilot:dev
+          imagePullPolicy: IfNotPresent
+          command: [uvicorn, ops_copilot.api.app:create_app, --factory, --host, 0.0.0.0, --port, "8080"]
+          ports: [{name: http, containerPort: 8080}]
+          env:
+            - {name: OPS_CONFIG_DIR, value: /config}
+            - {name: OPS_LOCAL, value: "1"}
+            # Shown on the System page; keep equal to the worker's values.
+            - {name: OPS_LLM_MODE, value: fake}
+            - {name: OPS_EASTER_EGGS, value: "1"}
+            - {name: TZ, value: UTC}
+            - name: OPS_DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: ops-copilot-secrets, key: OPS_DATABASE_URL}
+          readinessProbe: {httpGet: {path: /readyz, port: http}, periodSeconds: 10}
+          livenessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 20}
+          resources:
+            requests: {cpu: 50m, memory: 96Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: config, mountPath: /config}
+      volumes:
+        - {name: config, configMap: {name: ops-copilot-config}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ops-api, namespace: ops}
+spec:
+  selector: {app: ops-api}
+  ports: [{name: http, port: 8080, targetPort: http}]

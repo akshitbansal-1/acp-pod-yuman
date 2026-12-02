@@ -46,6 +46,12 @@ make test-db-up                                 # from repo root: start local te
 make ops-test                                   # from repo root: ruff + pytest
 cd ops-copilot && uv run pytest tests/unit/test_triage.py -q  # one file
 ```
+Dashboard (`ops-dashboard/`, Node 20+; TypeScript is pinned to 5.x for typescript-eslint):
+```bash
+cd ops-dashboard && npm ci && npm run lint && npm test && npm run build
+npm run gen:api                                 # regenerate src/api/types.ts after API changes
+OPS_API_URL=http://localhost:8083 npm run dev   # dev server proxying /api to the API service
+```
 Unit tests need no kind cluster, but need Docker and the test Postgres started by `make test-db-up`.
 `OPS_TEST_DATABASE_URL` can point to another test database; the default is the helper's
 `127.0.0.1:55432/ops_test`. Tests create isolated schemas. `tests/unit/conftest.py` copies the real

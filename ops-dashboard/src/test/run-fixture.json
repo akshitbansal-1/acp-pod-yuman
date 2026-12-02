@@ -1,0 +1,30 @@
+{
+  "id": "run123",
+  "playbook": "deploy_verify",
+  "service": "dummy-adserver",
+  "status": "fail",
+  "verdict": "fail",
+  "trigger_event_id": null,
+  "profile_ref": {"source": "gitops", "path": "apps/dummy-adserver/ops-profile.yaml", "ref": "abcdef1234"},
+  "profile_snapshot": {"verify": {"rounds": 10}},
+  "evidence_seq": 3,
+  "created_at": "2026-12-02T10:00:00+00:00",
+  "started_at": "2026-12-02T10:00:00+00:00",
+  "finished_at": "2026-12-02T10:05:00+00:00",
+  "data": {"event": {"version": "v2", "track": "pilot", "revision": "abcdef1234"}, "verdict": "fail", "failing_signals": ["p99_latency"]},
+  "rounds": [
+    {"n": 1, "at": "2026-12-02T10:02:00+00:00", "status": "pass", "results": [
+      {"check": "pilot_vs_master", "status": "pass", "summary": "ok", "evidence": [],
+       "data": {"signals": {"p99_latency": {"pilot": 0.05, "master": 0.048, "breached": false}}}}]},
+    {"n": 2, "at": "2026-12-02T10:03:00+00:00", "status": "fail", "results": [
+      {"check": "pilot_vs_master", "status": "fail", "summary": "p99_latency: pilot 0.144 vs master 0.048 (+200%)",
+       "evidence": [{"id": "ev1", "kind": "promql", "summary": "p99_latency: pilot 0.144 vs master 0.048", "link": "http://grafana/x", "command": "curl q"}],
+       "data": {"signals": {"p99_latency": {"pilot": 0.144, "master": 0.048, "breached": true}}}},
+      {"check": "pod_health", "status": "pass", "summary": "ok", "evidence": []}]}
+  ],
+  "notes": [
+    {"id": 1, "incident_id": "INC-0001", "kind": "ai", "markdown": "## AI investigation\n\nLatency.\n\n- **ev1** p99 breach\n- **ev9** tool evidence", "created_at": "2026-12-02T10:06:00+00:00"}
+  ],
+  "feedback": [],
+  "pass_streak": 0
+}

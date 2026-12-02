@@ -558,3 +558,45 @@ Resume: make colima-up; bash local/scripts/prepare_v2.sh; make db-up; make ui. K
 Airflow/UIs off and the approved monitoring reduction until P3 needs its operator. Check host
 memory pressure and node resources first. Tests: make test-db-up then make ops-test; use the
 approved kind pause/build window if needed. No retained lab data was deleted.
+
+## 15. P5 API service and dashboard (built in parallel with P3, live checks pending)
+
+Built on branch `feat/p5-api-dashboard` (worktree `../ops-lab-p5`, based on the P2 commit `805a0d3`)
+while P3 was in progress on `main`. The user chose this order on 2026-12-02 (P5 before P3/P4 merge).
+
+Built and verified offline:
+- `ops_copilot/api/` (`app.py`, `queries.py`, `schemas.py`, `openapi.py`): every endpoint of
+  ARCHITECTURE-V2 section 5 except `/api/dags`; cursor pagination via `before=<id of last item>`;
+  `/api/runs` and `/api/incidents` keep the v1 fields `local/scenarios/run.py` reads;
+  `/api/runs/{id}` adds `rounds` (from `verify_rounds`, falling back to `data.rounds`), `notes`,
+  `feedback`, `pass_streak`. Run: `uvicorn ops_copilot.api.app:create_app --factory`.
+- Easter eggs (`util/eggs.py`, `ops-dashboard/src/eggs/`): pass/low-traffic verdict footer,
+  quick-resolve line, startup logs, `/api/teapot`, `X-Ops-Copilot-Mood`, dashboard empty states,
+  loading text, 404, Konami captain mode, streak badge. `OPS_EASTER_EGGS=0` turns all off.
+- `ops-dashboard/`: Vite + React 19 + TypeScript, TanStack Query (10 s polling), React Router,
+  Recharts, react-markdown + rehype-sanitize. Pages: Overview, Changes, Run detail (signal charts,
+  rounds, notes with evidence links, evidence, feedback), Incidents, Services, System, 404.
+- Infra: `ops-dashboard/Dockerfile` + `nginx.conf` (proxies `/api` to `ops-api.ops`),
+  `local/manifests/ops-api/`, `local/manifests/ops-dashboard/`, Make targets `api-up`,
+  `dash-image`, `dash-up`; `make ui` forwards ops-api :8083 and ops-dashboard :8090.
+- Checks: `make ops-test` 221 passed, ruff clean; dashboard `npm run lint`, `npx tsc --noEmit`,
+  `npm test` (10 passed), `npm run build` clean. Local smoke test: API on a throwaway schema of
+  the test Postgres plus `vite dev`, every page checked in the browser (charts, evidence links,
+  feedback POST, 404 egg, captain mode); schema dropped afterwards. No cluster or image work was
+  done (P3 owned the lab).
+
+Deviations:
+- TypeScript pinned to 5.x: typescript-eslint 8 and openapi-typescript 7 do not accept TS 6/7 yet.
+- Bundle is about 930 kB (Recharts); Vite warns about chunk size. Accepted for an internal tool.
+- To avoid conflicts with P3, the old `/api/*` routes stay in `main.py`, the API has its own
+  manifest dir and Make targets (not folded into `ops-up`/`ops-reload`), and `.PHONY` was not edited.
+- The API reads `OPS_LLM_MODE` from its own env for the System page; keep it equal to the worker's.
+
+After P3 merges (remaining P5 work):
+1. Remove `/api/*` (except dev tick if still needed) from the worker; point the scenario runner's
+   `OPS` URL at the API; fold `api-up`/`dash-up` into `ops-up`/`ops-reload`; add `.PHONY` entries.
+2. `/api/system`: fill `capture` from `capture_status` and `consumer_lag` from Kafka (15 s cache);
+   the dashboard already renders both when present (heartbeat egg included).
+3. Live "Done when" checks: S2 watched in the dashboard (screenshot `local/out/p5-dashboard.png`),
+   S1 pass footer, System page job queue drains, one S2 with `OPS_LLM_MODE=anthropic`.
+4. `/api/dags` and the DAG views arrive with P4.

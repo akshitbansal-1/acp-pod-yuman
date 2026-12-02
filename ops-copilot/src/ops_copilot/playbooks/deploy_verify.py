@@ -15,6 +15,7 @@ from ..db.jobs import Jobs
 from ..db.notifications import NotificationStore
 from ..db.store import Store
 from ..models import AlertEvent, DeployEvent
+from ..util import eggs
 
 log = logging.getLogger(__name__)
 ORDER = {"pass": 0, "skip": 0, "warn": 1, "error": 1, "fail": 2}
@@ -130,15 +131,32 @@ class DeployVerify:
         log.info("verify_round run=%s n=%s status=%s", run["id"], n, status)
 
     @staticmethod
-    def _verdict(rounds: list[dict], failed: bool) -> str:
+    def _compared(rounds: list[dict]) -> bool:
+        return any(res["status"] != "skip" and res["check"] == "pilot_vs_master"
+                   for r in rounds for res in r["results"])
+
+    @classmethod
+    def _verdict(cls, rounds: list[dict], failed: bool) -> str:
         if failed:
             return "fail"
         statuses = [r["status"] for r in rounds]
-        compared = any(res["status"] != "skip" and res["check"] == "pilot_vs_master"
-                       for r in rounds for res in r["results"])
-        if "warn" in statuses or "fail" in statuses or not compared:
+        if "warn" in statuses or "fail" in statuses or not cls._compared(rounds):
             return "warn"
         return "pass"
+
+    @staticmethod
+    async def _pass_streak(tx, service: str) -> int:
+        """Passes in a row for the service including the run being published (eggs only)."""
+        rows = await tx._exec(
+            "SELECT status FROM runs WHERE playbook='deploy_verify' AND service=%s "
+            "AND status IN ('pass','warn','fail','error') ORDER BY seq DESC LIMIT 100",
+            (service,))
+        streak = 1
+        for row in rows:
+            if row["status"] != "pass":
+                break
+            streak += 1
+        return streak
 
     # ---- outputs -------------------------------------------------------------------------
     async def verify_publish(self, job: dict) -> None:
@@ -150,6 +168,11 @@ class DeployVerify:
             event = DeployEvent.model_validate(data["event"])
             verdict, iid = data["verdict"], data.get("incident")
             md = self._markdown(run["id"], event, data)
+            if verdict in ("pass", "warn"):  # eggs never touch fail/error output
+                egg = eggs.verdict_line(run["id"], verdict, event.started_at,
+                                        await self._pass_streak(tx, event.service),
+                                        not self._compared(data["rounds"]))
+                md += f"\n_{egg}_\n" if egg else ""
             if verdict == "fail":
                 if iid is None:
                     alert = AlertEvent(

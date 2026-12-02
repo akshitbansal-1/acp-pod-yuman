@@ -1,0 +1,28 @@
+# Dashboard (PLAN-V2 P5): static React build behind nginx, which proxies /api to ops-api.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ops-dashboard, namespace: ops}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: ops-dashboard}}
+  template:
+    metadata: {labels: {app: ops-dashboard}}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector: {pool: apps}
+      containers:
+        - name: ops-dashboard
+          image: ops-dashboard:dev
+          imagePullPolicy: IfNotPresent
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /, port: http}, periodSeconds: 10}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ops-dashboard, namespace: ops}
+spec:
+  selector: {app: ops-dashboard}
+  ports: [{name: http, port: 8080, targetPort: http}]

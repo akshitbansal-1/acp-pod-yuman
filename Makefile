@@ -58,11 +58,13 @@ ui:
 	pf monitoring kube-prometheus-stack-grafana 3000:80; \
 	pf gitea gitea-http 3001:3000; \
 	pf ops ops-copilot 8080:8080; \
+	pf ops ops-api 8083:8080; \
+	pf ops ops-dashboard 8090:8080; \
 	pf logging opensearch-dashboards 5601:5601; \
 	pf logging opensearch-cluster-master 9200:9200; \
 	pf monitoring kube-prometheus-stack-prometheus 9090:9090; \
 	pf monitoring kube-prometheus-stack-alertmanager 9093:9093; \
-	echo "ops-copilot :8080  Dashboards :5601  OpenSearch :9200  ArgoCD :8081  Grafana :3000  Gitea :3001  Prometheus :9090  Alertmanager :9093"
+	echo "ops-copilot :8080  ops-api :8083  ops-dashboard :8090  Dashboards :5601  OpenSearch :9200  ArgoCD :8081  Grafana :3000  Gitea :3001  Prometheus :9090  Alertmanager :9093"
 
 ui-stop:
 	@test -f local/out/.pf/pids && xargs kill < local/out/.pf/pids; rm -f local/out/.pf/pids; true
@@ -157,6 +159,21 @@ ops-up: db-up ops-image ops-config
 ops-reload: ops-image ops-config
 	$(KUBECTL) -n ops rollout restart deploy/ops-copilot
 	$(KUBECTL) -n ops rollout status deploy/ops-copilot --timeout=180s
+
+# ---- API service and dashboard (PLAN-V2 P5) ----
+api-up: ops-image ops-config
+	$(KUBECTL) apply -f local/manifests/ops-api/
+	$(KUBECTL) -n ops rollout restart deploy/ops-api
+	$(KUBECTL) -n ops rollout status deploy/ops-api --timeout=180s
+
+dash-image:
+	DOCKER_BUILDKIT=0 docker build -t ops-dashboard:dev ops-dashboard
+	kind load docker-image ops-dashboard:dev --name $(CLUSTER) --nodes $(CLUSTER)-worker
+
+dash-up: dash-image
+	$(KUBECTL) apply -f local/manifests/ops-dashboard/
+	$(KUBECTL) -n ops rollout restart deploy/ops-dashboard
+	$(KUBECTL) -n ops rollout status deploy/ops-dashboard --timeout=120s
 
 lint-config:
 	cd ops-copilot && OPS_CONFIG_DIR=config uv run python -m ops_copilot.lint_config
