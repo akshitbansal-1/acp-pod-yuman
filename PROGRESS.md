@@ -173,7 +173,11 @@ Checks and read-only connectors retain their behavior; Postgres owns durable wor
   https://github.com/akshitbansal-1/acp-pod-yuman on main using that account's Keychain credential.
   This is a publication checkpoint, not P3 acceptance completion. The application GITHUB_TOKEN
   remains read-only and is not used for publishing. Credentials, generated runtime files and
-  local output remain excluded; staged files and Git history are scanned before publication.
+  local output remain excluded. Published checkpoint fbfd2b9 (first commit) preserves earlier
+  project history. Gitleaks v8.30.1 checked the staged files and all history; its only finding
+  was the Makefile's environment-variable reference, verified to contain no credential literal.
+  Existing Python gate: Ruff clean, 262 tests; Docker integration: 1 passed. The optional
+  no-mistakes gate is not initialized here; manual publication checks were used.
 - P3 outage acceptance safety stop after S1-S5 passed: VM sampled 82-100 runnable processes,
   0-1% idle and unavailable Metrics API. Capture POST timed out at 25 s instead of returning
   a proved 503. Interrupted the probe; broker desired replicas restored to 1, capture/worker/k6
@@ -633,7 +637,8 @@ was stopped before resolution could be confirmed. On resume verify this marker r
 Current safety state: capture/worker/k6 replicas 0; Redpanda desired replicas 1; kind node
 containers paused (p3-outage-kind-pause.log). Postgres/Redpanda PVC/data preserved. The approved
 temporary fake cap 30 was removed, restoring default 10 (p3-fake-budget-restore.log). P5 API and
-dashboard remain offline; Airflow/UIs/exporters remain off. No scenario is running, no commit/push.
+dashboard remain offline; Airflow/UIs/exporters remain off. No scenario is running.
+The project publication checkpoint is recorded below; P3 acceptance remains incomplete.
 Image 8082a7fead6ec1d6dd9e05695bd78fe7f7cdf2430ee9a1e5931b9ddd1c7ade71 is already built/loaded.
 
 Resume only after resource pressure is relieved: kind_build_window.sh resume, inspect headroom,
@@ -659,7 +664,8 @@ fake-only override. Outage/replay only require delivery/idempotency, not a new A
 - [ ] Present every acceptance evidence; update docs/status/deviations/resume and suggest commit.
 
 User approved this plan and both proposed specification choices; see section 6. P4 is not in scope.
-P2 checkpoint 805a0d3 is committed; current uncommitted changes are P3 only.
+P2 checkpoint 805a0d3 and P3 implementation checkpoint fbfd2b9 are committed. The latter was
+published to akshitbansal-1/acp-pod-yuman/main at the user's request; it does not mark P3 complete.
 Redpanda pin: redpandadata/redpanda:v26.3.1 (official Docker example/release notes, ARM64 image).
 Sources: https://docs.redpanda.com/labs/docker-compose/single-broker/ and
 https://docs.redpanda.com/streaming/current/reference/releases/redpanda/ . aiokafka 0.15.0 locked.
